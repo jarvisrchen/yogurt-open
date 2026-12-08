@@ -1,11 +1,11 @@
-//! The local meeting pipeline both engines run: a VAD segmenter per channel, a final decode per utterance, and a partial ticker.
+//! The local meeting pipeline both engines run: a VAD segmenter per channel, a final decode per utterance behind a quiet gate, and a partial ticker.
 //!
 //! The engine only supplies [`Decode`]. Timestamps come from the segmenter, never the engine.
 //!
 //! ## Runtime safety invariant
 //!
 //! Both engines' decodes are synchronous C++ that block for hundreds of ms to seconds, which would starve tokio's worker threads.
-//! Every decode site (mic final, system final, partial ticker) must stay inside `tokio::task::spawn_blocking`.
+//! Every decode site (`spawn_finals`, which runs once per channel, and the partial ticker) must stay inside `tokio::task::spawn_blocking`.
 //! Removing one deadlocks the WS broadcast pump under load.
 //!
 //! ## Partial ticker reads the segmenter
@@ -16,7 +16,7 @@
 //! The segmenters therefore live behind `Arc<Mutex<_>>`, shared with the pump.
 //! It is a `std::sync::Mutex` so that holding it across an await is a compile error (the future stops being `Send`) rather than a stall of the audio pump.
 
-use crate::vad::{Segmenter, SegmenterEvent};
+use crate::vad::{level_db, QuietGate, Segmenter, SegmenterEvent};
 use crate::{AudioChunk, AudioRx, Channel, TranscriptEvent, TranscriptTx};
 use anyhow::Result;
 use std::sync::{Arc, Mutex};
@@ -41,58 +41,11 @@ pub(crate) async fn run(decode: Decode, mut audio_rx: AudioRx, txn: TranscriptTx
     let sys_seg = Arc::new(Mutex::new(Segmenter::new(16_000)));
 
     // Small queue: under sustained overload `try_send` drops rather than blocking the audio pump, like the deepgram adapter.
-    let (mic_seg_tx, mut mic_seg_rx) = mpsc::channel::<(Vec<i16>, u64, u64)>(8);
-    let (sys_seg_tx, mut sys_seg_rx) = mpsc::channel::<(Vec<i16>, u64, u64)>(8);
+    let (mic_seg_tx, mic_seg_rx) = mpsc::channel::<(Vec<i16>, u64, u64)>(8);
+    let (sys_seg_tx, sys_seg_rx) = mpsc::channel::<(Vec<i16>, u64, u64)>(8);
 
-    let txn_mic = txn.clone();
-    tokio::spawn(async move {
-        while let Some((pcm, start_ms, _end_ms)) = mic_seg_rx.recv().await {
-            let decode = decode_mic.clone();
-            // Must run on a blocking thread.
-            let (text, confidence) = tokio::task::spawn_blocking(move || {
-                decode(&pcm, /* fast */ false)
-            })
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or_default();
-            if text.is_empty() {
-                continue;
-            }
-            let _ = txn_mic.send(TranscriptEvent {
-                ts_ms: start_ms,
-                channel: Channel::Mic,
-                text,
-                is_final: true,
-                confidence,
-            });
-        }
-    });
-
-    let txn_sys = txn.clone();
-    tokio::spawn(async move {
-        while let Some((pcm, start_ms, _end_ms)) = sys_seg_rx.recv().await {
-            let decode = decode_sys.clone();
-            // Must run on a blocking thread.
-            let (text, confidence) = tokio::task::spawn_blocking(move || {
-                decode(&pcm, /* fast */ false)
-            })
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or_default();
-            if text.is_empty() {
-                continue;
-            }
-            let _ = txn_sys.send(TranscriptEvent {
-                ts_ms: start_ms,
-                channel: Channel::System,
-                text,
-                is_final: true,
-                confidence,
-            });
-        }
-    });
+    spawn_finals(Channel::Mic, mic_seg_rx, decode_mic, txn.clone());
+    spawn_finals(Channel::System, sys_seg_rx, decode_sys, txn.clone());
 
     // Decoding both channels per tick does not fit: a full 25 s buffer decodes in ~585 ms on large-v3-turbo,
     // so two would exceed the 1 s tick and `interval`'s default `Burst` behavior would spin catching up.
@@ -222,4 +175,48 @@ pub(crate) async fn run(decode: Decode, mut audio_rx: AudioRx, txn: TranscriptTx
     drop(mic_seg_tx);
     drop(sys_seg_tx);
     Ok(())
+}
+
+/// Decode each finished utterance of one channel and send it as a final, unless the quiet gate takes it for background noise.
+fn spawn_finals(
+    channel: Channel,
+    mut rx: mpsc::Receiver<(Vec<i16>, u64, u64)>,
+    decode: Decode,
+    txn: TranscriptTx,
+) {
+    tokio::spawn(async move {
+        let mut gate = QuietGate::default();
+        while let Some((pcm, start_ms, _end_ms)) = rx.recv().await {
+            let level = level_db(&pcm);
+            let decode = decode.clone();
+            // Must run on a blocking thread.
+            let (text, confidence) = tokio::task::spawn_blocking(move || {
+                decode(&pcm, /* fast */ false)
+            })
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
+            if text.is_empty() {
+                continue;
+            }
+            if !gate.keep(level, &text) {
+                tracing::debug!(
+                    ?channel,
+                    level_db = level,
+                    reference_db = gate.reference_db(),
+                    %text,
+                    "quiet gate: dropped a short final far below the channel's speech level"
+                );
+                continue;
+            }
+            let _ = txn.send(TranscriptEvent {
+                ts_ms: start_ms,
+                channel,
+                text,
+                is_final: true,
+                confidence,
+            });
+        }
+    });
 }

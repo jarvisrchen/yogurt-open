@@ -186,3 +186,110 @@ impl Segmenter {
         self.cursor_ms += FRAME_MS;
     }
 }
+
+/// How far below the channel's speech level a short final must sit to count as background noise.
+const QUIET_GATE_DB: f32 = 20.0;
+
+/// Finals of this many words or fewer are the ones the gate judges, and longer ones set the speech level.
+/// Engines turn noise into short stock phrases ("Thank you.", "Yeah."), and a quiet sentence of real words is a distant speaker worth keeping.
+const GATE_MAX_WORDS: usize = 3;
+
+/// Small, so one long final on a quieter mic or from a quieter speaker lowers the reference before their short replies get judged.
+const GATE_HISTORY: usize = 3;
+
+/// A segment's loudness in dBFS: the 90th-percentile RMS of its 30 ms frames, so the trailing silence the segmenter keeps does not dilute it.
+pub fn level_db(pcm: &[i16]) -> f32 {
+    let mut frames: Vec<f64> = pcm
+        .chunks_exact(FRAME_SAMPLES)
+        .map(|f| f.iter().map(|&s| (s as f64).powi(2)).sum::<f64>() / f.len() as f64)
+        .collect();
+    if frames.is_empty() {
+        return f32::NEG_INFINITY;
+    }
+    frames.sort_by(f64::total_cmp);
+    let ms = frames[(frames.len() - 1) * 9 / 10];
+    (10.0 * (ms / (i16::MAX as f64).powi(2)).max(1e-12).log10()) as f32
+}
+
+/// Drops short finals that are much quieter than the channel's real speech: local engines decode background noise into "Thank you." or "Yeah.".
+#[derive(Default)]
+pub struct QuietGate {
+    speech_levels: std::collections::VecDeque<f32>,
+}
+
+impl QuietGate {
+    /// Long finals always pass and become the speech level. Until one arrives, everything is kept.
+    pub fn keep(&mut self, level_db: f32, text: &str) -> bool {
+        if text.split_whitespace().count() > GATE_MAX_WORDS {
+            if self.speech_levels.len() == GATE_HISTORY {
+                self.speech_levels.pop_front();
+            }
+            self.speech_levels.push_back(level_db);
+            return true;
+        }
+        self.reference_db()
+            .is_none_or(|r| level_db >= r - QUIET_GATE_DB)
+    }
+
+    /// The quietest recent speech level, so a gate error drops nothing a real speaker said at that level.
+    pub fn reference_db(&self) -> Option<f32> {
+        self.speech_levels.iter().copied().reduce(f32::min)
+    }
+}
+
+#[cfg(test)]
+mod quiet_gate_tests {
+    use super::*;
+
+    fn tone(amp: f64) -> Vec<i16> {
+        (0..16_000)
+            .map(|i| (amp * (i as f64 * 0.1).sin()) as i16)
+            .collect()
+    }
+
+    #[test]
+    fn level_tracks_amplitude_and_ignores_trailing_silence() {
+        let loud = level_db(&tone(10_000.0));
+        let quiet = level_db(&tone(1_000.0));
+        assert!((loud - quiet - 20.0).abs() < 0.5, "{loud} vs {quiet}");
+        let mut with_tail = tone(10_000.0);
+        with_tail.extend(std::iter::repeat_n(0, 8_000));
+        assert!((level_db(&with_tail) - loud).abs() < 0.5);
+        assert_eq!(level_db(&[]), f32::NEG_INFINITY);
+    }
+
+    #[test]
+    fn keeps_everything_until_a_speech_level_exists() {
+        let mut g = QuietGate::default();
+        assert!(g.keep(-80.0, "Thank you."));
+        assert_eq!(g.reference_db(), None);
+    }
+
+    #[test]
+    fn drops_only_short_finals_far_below_speech() {
+        let mut g = QuietGate::default();
+        assert!(g.keep(-20.0, "the rebar inspection is on tuesday"));
+        assert!(!g.keep(-45.0, "Thank you."), "quiet stock phrase is noise");
+        assert!(g.keep(-35.0, "Yeah."), "a quieter real reply stays");
+        assert!(
+            g.keep(-50.0, "the permit fee went up again"),
+            "a distant sentence stays and is not judged"
+        );
+    }
+
+    #[test]
+    fn one_long_final_on_a_quieter_mic_protects_its_short_replies() {
+        let mut g = QuietGate::default();
+        for _ in 0..GATE_HISTORY {
+            g.keep(-15.0, "said on the headset mic");
+        }
+        assert!(!g.keep(-40.0, "Sounds good."));
+        g.keep(-40.0, "now on the laptop mic across the desk");
+        assert_eq!(g.reference_db(), Some(-40.0));
+        assert!(g.keep(-40.0, "Sounds good."));
+        for _ in 0..GATE_HISTORY {
+            g.keep(-15.0, "back on the headset mic");
+        }
+        assert_eq!(g.reference_db(), Some(-15.0), "the quiet level ages out");
+    }
+}

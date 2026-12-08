@@ -404,6 +404,16 @@ export interface ActiveRecording {
   auto_stop_at: number | null;
   /** Unix ms the recording was paused at, or null while it runs. */
   paused_since: number | null;
+  /** Whether the bubble is hidden for this recording, or null while Settings turns it off. */
+  bubble_hidden?: boolean | null;
+}
+
+/** `POST /api/meetings/:id/bubble-hidden`: hide the meeting bubble for this recording only. */
+export async function setBubbleHidden(id: string, hidden: boolean): Promise<void> {
+  await json<{ status: string }>(`/api/meetings/${id}/bubble-hidden`, {
+    method: "POST",
+    body: JSON.stringify({ hidden }),
+  });
 }
 
 /** `POST /api/meetings/:id/paused`: pause or resume the whole recording. */

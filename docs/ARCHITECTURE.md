@@ -552,12 +552,20 @@ The pieces, and why each is shaped that way:
 - **`set_no_context` differs per decoder.** The partial decoder runs with `no_context(true)` so it cannot carry a hallucination forward from the previous window. The final decoder runs with `no_context(false)` so consecutive utterances read coherently.
 - **`WhisperState` is created fresh per decode**, while the `WhisperContext` (the weights) is shared by `Arc`. `create_state` is cheap and pooling would complicate the `spawn_blocking` lifetimes for no gain.
 
-> **The invariant not to break.** Both engines' decodes are synchronous C++ that block for hundreds of ms to several seconds. Every decode site in `pipeline.rs` is wrapped in `tokio::task::spawn_blocking`: the mic final decoder, the system final decoder, and the partial ticker. Remove one and you deadlock the WebSocket broadcast pump under load. There should always be at least three occurrences in that file.
+> **The invariant not to break.** Both engines' decodes are synchronous C++ that block for hundreds of ms to several seconds.
+> Every decode site in `pipeline.rs` is wrapped in `tokio::task::spawn_blocking`: the final decoder `spawn_finals` (one task per channel) and the partial ticker.
+> Remove one and you deadlock the WebSocket broadcast pump under load.
+> There should always be at least two occurrences in that file.
 
 What the meeting pipeline takes from whisper, and how Parakeet fills it:
 
 - **Timestamps** come from the segmenter, never the engine, so they are the same for both.
 - **Confidence** is whisper's no-speech probability, which drops a segment under 0.4 as noise. Parakeet reports none, so that filter never drops its lines, and the filler-word and sound-tag filters still apply.
+- **The quiet gate** drops a final of three words or fewer whose loudness (`vad::level_db`) sits 20 dB or more below the quietest of that channel's last three longer finals.
+  Both engines decode quiet fan, typing, or music noise that the VAD let through into "Thank you." or "Yeah.", and loudness is the one signal both engines share.
+  Noise within 20 dB of the speech level still gets through, because a distant speaker's real reply sits in the same range.
+  The reference is the quietest recent level, so one sentence on a quieter mic or from a quieter speaker protects their short replies right away.
+  `stt_eval --segments` prints each segment's level and the gate's decision, for tuning on recorded or synthesized clips.
 - **Language** is forced to English for whisper. Parakeet v3 knows 25 European languages and picks one itself, with no way to force it.
 - **Prompts** carry the Voice dictionary, read once when the meeting starts.
   whisper gets up to 50 words as the initial prompt of each final, Learned and newest first, and partials get none, since they decode every second.
@@ -990,21 +998,19 @@ Version truth lives in `Cargo.toml` / `web/package.json`; this section records t
 
 ### Hard constraints (violating any of these is a bug)
 
-- **Privacy:** audio never leaves the machine unless the user opts into cloud STT, and even then only audio.
+- **Privacy:** audio never leaves the machine unless the user opts into cloud STT, and even then only audio, only to Deepgram.
 Notes and transcripts leave only to the LLM provider the user configures (enhance and chat) and to a Yogurt Cloud the user connects, which is their own Supabase project ([§12](#12-yogurt-cloud-sync)).
-The Voice dictionary and snippets reach that Cloud only when the user presses Upload to Cloud in Settings > Voice ([§12](#copying-the-voice-setup)).
-Voice daily totals, counts per day and never text or app names, reach it only from a device where the user turned on Share daily totals ([§12](#sharing-voice-daily-totals)).
-That Cloud's chat sends a meeting's transcript, or the titles, dates, notes, and transcript excerpts of the meetings a cross-meeting question finds, from the user's Vercel project to the LLM provider set there.
 Captured audio is deleted after transcription.
-A meeting recorded on a phone in the Cloud webapp streams its audio to Deepgram, unless the user picked Local in the Android app, where a model on the phone transcribes it, and the phone holds that audio in memory only while it waits for a socket or the model ([§12](#12-yogurt-cloud-sync)).
 API keys and the Yogurt Cloud connection live only in `keys.json` in the data directory, `~/.yogurt/keys.json` by default (mode 0600, written atomically) - never in SQLite, never in a response body, never in a log line.
-The exceptions are the Cloud chat's LLM key and the Cloud's Deepgram key, which live in the user's Vercel project's environment and are never returned or logged.
+[DATA-FLOWS.md](DATA-FLOWS.md) is the source of truth for every flow, secret, and exception, Voice, the Cloud, and the phone included.
 - **Single process:** audio capture, STT, LLM calls, web serving, and SQLite all run in one Rust binary.
 No subprocesses, no IPC, no sidecar binaries - with one narrow, opt-in exception (LLM-4, 2026-08-31): `yogurt-llm::CliClient` may spawn a locally-installed agent CLI as an LLM provider, but only when the user has explicitly picked it in Settings - never as an automatic fallback behind another provider. See [§7.6](#76-the-cli-provider-exception-llm-4) for the mechanism and containment, and don't extend this exception to a new call site without revisiting it here.
 A second, user-initiated exception: a Homebrew install runs `brew` when the user clicks Update, and nothing else ever runs it ([§14](#14-in-app-updates)).
+[DATA-FLOWS.md](DATA-FLOWS.md#processes) lists every process yogurt spawns, `/usr/bin/open` included.
 - **No telemetry:** zero phone-home, not even opt-in crash reporting.
 The update check ([§14](#14-in-app-updates)) reads a public file and sends nothing about the user, and the user can turn it off.
-- **Platform:** macOS 13+ only - ScreenCaptureKit is the audio-loopback mechanism and sets the floor.
+[DATA-FLOWS.md](DATA-FLOWS.md#phone-home-requests) lists every request yogurt makes on its own.
+- **Platform:** macOS 13+ only - ScreenCaptureKit is the audio-loopback mechanism and sets the floor - plus the Android companion app in `android/`, which runs no part of the Mac app.
 - **Distribution:** a single static binary; `web/dist` is embedded via `rust-embed`, SQLite is bundled via `rusqlite`.
 
 ### Rejected alternatives

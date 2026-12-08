@@ -4,3 +4,6 @@
 # for HTTPS, so CMake gets no OpenSSL. llama-cpp-sys-2 forwards CMAKE_* but does not rerun its build when
 # one changes, so after changing this run `cargo clean -p llama-cpp-sys-2`.
 CMAKE_DISABLE_FIND_PACKAGE_OpenSSL = "ON"
+# Patches whisper.cpp's Metal backend before it builds (crates/yogurt-stt/patches). whisper-rs-sys does not
+# rerun its build when this changes either, so after changing it or the patch run `cargo clean -p whisper-rs-sys`.
+CMAKE_PROJECT_INCLUDE = { value = "crates/yogurt-stt/patches/whisper-project.cmake", relative = true, force = true }

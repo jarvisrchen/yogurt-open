@@ -18,6 +18,7 @@
   --color-matcha:  #5E9E73;  /* local-only / privacy / success            */
   --color-mtsoft:  #E7F0E8;  /* soft matcha: local-mode badges           */
   --color-mut:     #8A8174;  /* muted text on cards                       */
+  --color-quiet:   #968E82;  /* resting row icons, at least 3:1 on card   */
   --color-raised:  #FFFFFF;  /* selected segment, lighter than its track  */
   /* Label chip palette (LabelChip.tsx): the three non-brand label colors. */
   --color-lilac:     #8A5BB8;
@@ -205,6 +206,7 @@
   --color-matcha:  #7FBE8C;
   --color-mtsoft:  #22342A;
   --color-mut:     #9B9285;
+  --color-quiet:   #787066;
   --color-raised:  #4A433A;
   --color-lilac:     #C4A2E8;
   --color-lilacsoft: #33283F;

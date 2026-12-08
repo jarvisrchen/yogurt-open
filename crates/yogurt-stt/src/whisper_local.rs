@@ -163,6 +163,22 @@ impl Stt for WhisperLocal {
 mod tests {
     use super::*;
 
+    /// Unpatched, ggml aborts the whole process when a Metal command buffer fails.
+    /// The patch is applied from `.cargo/config.toml`, which a stale `whisper-rs-sys` build or a cargo run outside the repo skips without a word.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn the_linked_ggml_carries_the_metal_no_abort_patch() {
+        // No test here decodes, so without this reference the linker drops ggml-metal.
+        std::hint::black_box(WhisperLocal::load as fn(PathBuf) -> Result<WhisperLocal>);
+        // Spelled differently here so this test's own literal is not what the search finds.
+        let patched = "recreate_the_backend_to_recover".replace('_', " ");
+        let exe = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        assert!(
+            exe.windows(patched.len()).any(|w| w == patched.as_bytes()),
+            "ggml-metal-no-abort.patch is not in this build: run `cargo clean -p whisper-rs-sys`"
+        );
+    }
+
     #[test]
     fn the_prompt_keeps_the_first_words_and_puts_them_last() {
         let words: Vec<String> = (0..60).map(|i| format!("w{i}")).collect();

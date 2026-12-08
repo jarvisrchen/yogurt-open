@@ -75,16 +75,18 @@ export function formatDuration(startedAt: number, endedAt: number): string | nul
 
 const PILL =
   "inline-flex items-center gap-1.5 rounded-pill px-2.5 py-1 text-meta font-medium leading-none";
+// The Library row's meta line: an outline instead of a fill, so provenance stays quieter than labels.
+const QUIET = "inline-flex items-center gap-1 rounded-pill border border-line px-2 py-0.5 text-meta text-mut leading-none";
 // Caps a model name we have not seen yet so it cannot squeeze the Library row's title.
 const LABEL = "min-w-0 max-w-[12rem] truncate";
 
 // A native `title` only appears after a second of holding still, so users missed it.
 // Same surface as the app's menus (bg-card, border-line, shadow-pop), with the ID in mono.
-function FullName({ caption, value }: { caption: string; value: string }) {
+function FullName({ caption, value, left = false }: { caption: string; value: string; left?: boolean }) {
   return (
     <span
       role="tooltip"
-      className="pointer-events-none absolute right-0 top-full z-20 mt-1.5 flex flex-col gap-1 whitespace-nowrap rounded-chip border border-line bg-card px-2.5 py-2 text-left leading-none shadow-pop opacity-0 translate-y-0.5 transition duration-150 ease-pop group-hover/pill:translate-y-0 group-hover/pill:opacity-100 group-hover/pill:delay-150"
+      className={`pointer-events-none absolute ${left ? "left-0" : "right-0"} top-full z-20 mt-1.5 flex flex-col gap-1 whitespace-nowrap rounded-chip border border-line bg-card px-2.5 py-2 text-left leading-none shadow-pop opacity-0 translate-y-0.5 transition duration-150 ease-pop group-hover/pill:translate-y-0 group-hover/pill:opacity-100 group-hover/pill:delay-150`}
     >
       <span className="text-caption font-medium text-mut">{caption}</span>{" "}
       <span className="font-mono text-meta font-normal text-ink">{value}</span>
@@ -110,13 +112,13 @@ export function MetaPill({
   );
 }
 
-export function EnginePill({ sttEngine }: { sttEngine: string | null | undefined }) {
+export function EnginePill({ sttEngine, quiet = false }: { sttEngine: string | null | undefined; quiet?: boolean }) {
   const engine = parseSttEngine(sttEngine);
   if (!engine) return null;
   const tone = engine.cloud ? "bg-card text-mut border border-line" : "bg-mtsoft text-ink";
   return (
     <span
-      className={`${PILL} ${tone} relative group/pill`}
+      className={`${quiet ? QUIET : `${PILL} ${tone}`} relative group/pill`}
       data-testid="engine-pill"
     >
       {engine.cloud ? (
@@ -126,7 +128,7 @@ export function EnginePill({ sttEngine }: { sttEngine: string | null | undefined
       )}
       <span className={LABEL}>{engine.text}</span>
       {engine.full !== engine.text && (
-        <FullName caption={engine.cloud ? "Cloud" : "Local"} value={engine.text} />
+        <FullName caption={engine.cloud ? "Cloud" : "Local"} value={engine.text} left={quiet} />
       )}
     </span>
   );
@@ -136,21 +138,23 @@ export function EnginePill({ sttEngine }: { sttEngine: string | null | undefined
 export function LlmPill({
   llmModel,
   caption = "Enhanced by",
+  quiet = false,
 }: {
   llmModel: string | null | undefined;
   caption?: string;
+  quiet?: boolean;
 }) {
   const model = parseLlmModel(llmModel);
   if (!model) return null;
   const Icon = model.cli ? Terminal : Sparkles;
   return (
     <span
-      className={`${PILL} bg-blsoft text-ink relative group/pill`}
+      className={`${quiet ? QUIET : `${PILL} bg-blsoft text-ink`} relative group/pill`}
       data-testid="llm-pill"
     >
       <Icon size={12} aria-hidden className="shrink-0 text-blue" />
       <span className={LABEL}>{model.text}</span>
-      <FullName caption={caption} value={model.full} />
+      <FullName caption={caption} value={model.full} left={quiet} />
     </span>
   );
 }

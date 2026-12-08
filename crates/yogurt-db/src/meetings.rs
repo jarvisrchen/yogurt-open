@@ -754,8 +754,8 @@ impl MeetingRepo {
     /// The query is wrapped as `"<sanitized>"*`, a single prefix-matched phrase, with embedded `"` doubled (FTS5 quoting).
     /// That keeps FTS5 operators (`OR`, `NEAR`, column filters) out: typing `notes:foo` searches the literal string.
     ///
-    /// Ranking: `bm25(meetings_fts)`, ties broken by `started_at DESC, id DESC`.
-    /// A date-shaped query ("10/6/26") also matches every meeting that started that local day, ahead of the text matches.
+    /// Newest first, as [`Self::list_page`] orders, since the Library groups the page under day headers.
+    /// A date-shaped query ("10/6/26") also matches every meeting that started that local day.
     pub fn search_page(
         &self,
         query: &str,
@@ -775,14 +775,10 @@ impl MeetingRepo {
             query_page(
                 conn,
                 &format!(
-                    "meetings m LEFT JOIN (SELECT rowid AS rid, bm25(meetings_fts) AS rank \
-                         FROM meetings_fts WHERE meetings_fts MATCH :q) f ON f.rid = m.rowid \
-                     WHERE (f.rid IS NOT NULL OR {ON_DAY}) AND {FILTER_SQL}"
+                    "meetings m WHERE (m.rowid IN (SELECT rowid FROM meetings_fts \
+                         WHERE meetings_fts MATCH :q) OR {ON_DAY}) AND {FILTER_SQL}"
                 ),
-                &format!(
-                    "COALESCE({ON_DAY}, 0) DESC, CASE WHEN {ON_DAY} THEN NULL ELSE f.rank END, \
-                     m.started_at DESC, m.id DESC"
-                ),
+                "m.started_at DESC, m.id DESC",
                 &[(":q", &match_expr), (":ds", &day_start), (":de", &day_end)],
                 filter,
                 limit,
@@ -792,7 +788,7 @@ impl MeetingRepo {
     }
 
     /// Top `limit` meetings for cross-meeting chat, each with a transcript excerpt around the matched terms.
-    /// Unlike [`Self::search`], `terms` are ORed, so bm25 ranks a meeting higher the more of them it hits.
+    /// Unlike [`Self::search_page`], `terms` are ORed, so bm25 ranks a meeting higher the more of them it hits.
     /// No terms means the newest meetings. `range` is `[start, end)` unix ms on `started_at`.
     pub fn retrieve(
         &self,
@@ -1721,46 +1717,50 @@ mod tests {
     }
 
     #[test]
-    fn it_ranks_by_bm25() {
+    fn search_lists_newest_first_inside_a_label_too() {
         let repo = fresh_repo();
-        // Both meetings contain "palette"; meeting B contains it more
-        // times in notes_md, so bm25 should rank it ahead of A.
-        let a = repo
-            .create(NewMeeting {
-                title: "A".into(),
-                started_at_unix_ms: Some(1_000),
-                ..Default::default()
-            })
+        let mk = |title: &str, at, notes: &str| {
+            let m = repo
+                .create(NewMeeting {
+                    title: title.into(),
+                    started_at_unix_ms: Some(at),
+                    ..Default::default()
+                })
+                .unwrap();
+            repo.patch(
+                &m.id,
+                MeetingPatch {
+                    notes_md: Some(notes.into()),
+                    ..Default::default()
+                },
+            )
             .unwrap();
-        let b = repo
-            .create(NewMeeting {
-                title: "B".into(),
-                started_at_unix_ms: Some(2_000),
-                ..Default::default()
-            })
-            .unwrap();
-        repo.patch(
-            &a.id,
-            MeetingPatch {
-                notes_md: Some("- palette discussion".into()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        repo.patch(
-            &b.id,
-            MeetingPatch {
-                notes_md: Some("- palette refresh\n- palette tokens".into()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let hits = search(&repo, "palette", 50).unwrap();
-        assert_eq!(hits.len(), 2, "both meetings should match");
+            m.id
+        };
+        // The oldest meeting says "palette" most, so a relevance rank would put it first.
+        let old = mk("A", 1_000, "- palette refresh\n- palette tokens\n- palette");
+        let mid = mk("B", 2_000, "- palette discussion");
+        let new = mk("C", 3_000, "- palette");
+        let labels = crate::LabelRepo::new(repo.db.clone());
+        let (l, _) = labels.find_or_create("Design", None).unwrap();
+        for id in [&old, &mid] {
+            labels
+                .set_for_meeting(id, std::slice::from_ref(&l.id))
+                .unwrap();
+        }
+        let ids = |f: &MeetingFilter| -> Vec<String> {
+            let p = repo.search_page("palette", f, 25, 0).unwrap();
+            p.meetings.into_iter().map(|m| m.id).collect()
+        };
         assert_eq!(
-            hits[0].id, b.id,
-            "bm25 should rank the more-frequent match first",
+            ids(&MeetingFilter::default()),
+            [new, mid.clone(), old.clone()]
         );
+        let by_label = MeetingFilter {
+            label_id: Some(l.id.clone()),
+            ..Default::default()
+        };
+        assert_eq!(ids(&by_label), [mid, old]);
     }
 
     #[test]

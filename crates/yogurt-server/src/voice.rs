@@ -5,7 +5,7 @@
 //! The clip lives only in memory and is dropped once it is transcribed.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,66 @@ const POLL: Duration = Duration::from_secs(2);
 /// How long after the release Deepgram has to return the text before the local model takes over.
 /// Streaming leaves only the tail to flush, which took about 0.2 s here, but 1 run in 30 stalled for 48 s.
 const DEEPGRAM_WAIT: Duration = Duration::from_secs(2);
+
+const SAMPLES_PER_SEC: usize = yogurt_audio::SAMPLE_RATE_HZ as usize;
+
+/// A hands-free clip this quiet for this many samples was likely forgotten, so it stops and is saved without a paste.
+const QUIET_STOP_SAMPLES: usize = 30 * SAMPLES_PER_SEC;
+
+/// A hands-free clip also stops at this length, since room noise the VAD takes for speech never lets the quiet stop fire.
+const HANDS_FREE_MAX_SAMPLES: usize = 600 * SAMPLES_PER_SEC;
+
+/// Tells, frame by frame, when a hands-free clip was likely forgotten.
+struct Forgotten {
+    vad: yogurt_stt::vad::Segmenter,
+    heard: usize,
+    /// Samples heard when speech last ended or was still going.
+    spoke_at: usize,
+}
+
+impl Forgotten {
+    fn new() -> Self {
+        Self {
+            vad: yogurt_stt::vad::Segmenter::new(SAMPLES_PER_SEC),
+            heard: 0,
+            spoke_at: 0,
+        }
+    }
+
+    fn quiet(&self) -> usize {
+        self.heard - self.spoke_at
+    }
+
+    /// `true` once the clip should stop.
+    fn hear(&mut self, samples: &[i16]) -> bool {
+        self.heard += samples.len();
+        let mut ended = None;
+        self.vad.push(samples, |e| {
+            if let yogurt_stt::vad::SegmenterEvent::Segment { end_ms, .. } = e {
+                ended = Some(end_ms as usize * SAMPLES_PER_SEC / 1000);
+            }
+        });
+        if let Some(end) = ended {
+            self.spoke_at = end.min(self.heard);
+        }
+        // A keystroke or a cough opens an utterance too, but the segmenter drops it well before 2 s.
+        if self
+            .vad
+            .pending()
+            .is_some_and(|(pcm, _)| pcm.len() >= 2 * SAMPLES_PER_SEC)
+        {
+            self.spoke_at = self.heard;
+        }
+        self.quiet() >= QUIET_STOP_SAMPLES || self.heard >= HANDS_FREE_MAX_SAMPLES
+    }
+
+    /// Whisper invents words for a long silence, so a clip that went quiet keeps only a second of it.
+    fn trim(&self, pcm: &mut Vec<i16>) {
+        if self.quiet() >= QUIET_STOP_SAMPLES {
+            pcm.truncate(pcm.len() - self.quiet() + SAMPLES_PER_SEC);
+        }
+    }
+}
 
 pub fn spawn(state: AppState) {
     tokio::spawn(async move {
@@ -95,6 +155,17 @@ enum Stt {
 /// Where a cleanup waits for the hotkey or Esc. Set while the pill says Cleaning up.
 type Cleaning = Arc<Mutex<Option<oneshot::Sender<Interrupt>>>>;
 
+/// Where a finished clip's text goes.
+#[derive(Clone, Copy)]
+enum Deliver {
+    /// Into the app in front, and then to the history.
+    Paste,
+    /// To the Try Voice field on the page, cleaned up as for that kind of app, and never saved.
+    Try(Kind),
+    /// To the history only, for a forgotten hands-free clip.
+    Save,
+}
+
 /// Pastes in the order the clips finished.
 struct Order {
     after: Option<oneshot::Receiver<()>>,
@@ -149,14 +220,20 @@ struct Voice {
     status: String,
     /// Proof this yogurt owns its shortcut on this machine, so no other yogurt answers the same press.
     lock: Option<crate::voice_lock::ShortcutLock>,
+    /// Where a clip's frame task asks, with the clip's id, for a forgotten hands-free clip to stop.
+    stop_forgotten: Option<mpsc::UnboundedSender<u64>>,
+    /// Set when a clip stopped without the hotkey, so the tap leaves hands-free and the next press starts a clip.
+    stopped_alone: Arc<AtomicBool>,
 }
 
 const NOT_TRUSTED: &str = "waiting for Accessibility: turn on the terminal that runs yogurt in System Settings > Privacy & Security > Accessibility";
 
 async fn run(state: AppState) {
     let (tx, mut rx) = mpsc::unbounded_channel::<(Action, Instant)>();
+    let (forgotten_tx, mut forgotten) = mpsc::unbounded_channel::<u64>();
     let mut voice = Voice {
         hotkey: state.voice.hotkey.clone(),
+        stop_forgotten: Some(forgotten_tx),
         ..Voice::default()
     };
     let mut tick = tokio::time::interval(POLL);
@@ -166,6 +243,10 @@ async fn run(state: AppState) {
             _ = state.voice.wake.notified() => {}
             Some((action, at)) = rx.recv() => {
                 voice.act(&state, action, at);
+                continue;
+            }
+            Some(id) = forgotten.recv() => {
+                voice.stop_forgotten(&state, id);
                 continue;
             }
         }
@@ -366,6 +447,7 @@ impl Voice {
             return Err(NOT_TRUSTED.into());
         }
         let tx = tx.clone();
+        let stopped_alone = self.stopped_alone.clone();
         let cleaning = self.cleaning.clone();
         let cleaning_up = move || {
             lock(&cleaning)
@@ -376,6 +458,7 @@ impl Voice {
             self.hotkey.clone(),
             state.voice.recording.clone(),
             cleaning_up,
+            move || stopped_alone.swap(false, Ordering::SeqCst),
             move |a, at| {
                 let _ = tx.send((a, at));
             },
@@ -469,20 +552,31 @@ impl Voice {
                     }
                     None => (None, None),
                 };
+                let stop_forgotten = self.stop_forgotten.clone();
                 // Ends when dropping the mic drops the frame sender, and then drops `audio`, which ends the Deepgram stream.
                 let pcm = tokio::spawn(async move {
                     let mut pcm = Vec::new();
+                    let mut forgotten = Forgotten::new();
+                    let mut asked = false;
                     loop {
                         match frames.recv().await {
                             Ok(f) => {
                                 yogurt_voice::level(crate::meetings::peak_amplitude(&f.samples));
                                 pcm.extend_from_slice(&f.samples);
+                                if forgotten.hear(&f.samples) && !asked {
+                                    asked = stop_forgotten
+                                        .as_ref()
+                                        .is_some_and(|tx| tx.send(id).is_ok());
+                                }
                                 if let Some(audio) = &audio {
                                     let _ = audio.send(f.samples);
                                 }
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => {}
-                            Err(broadcast::error::RecvError::Closed) => return pcm,
+                            Err(broadcast::error::RecvError::Closed) => {
+                                forgotten.trim(&mut pcm);
+                                return pcm;
+                            }
                         }
                     }
                 });
@@ -516,34 +610,63 @@ impl Voice {
                     tracing::info!("voice: skipped the cleanup");
                 }
             }
-            Action::Finish => {
-                let Some(mut clip) = self.clip.take() else {
-                    return;
-                };
-                if !clip.mic.end() {
-                    return;
-                }
-                let id = clip.id;
-                let Some(stt) = clip.stt.take() else {
-                    return yogurt_voice::show(id, PillState::Hidden);
-                };
-                yogurt_voice::show(id, PillState::Transcribing);
-                let (pasted, turn) = oneshot::channel();
-                let order = Order {
-                    after: self.last_paste.replace(turn),
-                    _pasted: pasted,
-                };
-                tokio::spawn(finish(
-                    state.clone(),
-                    clip,
-                    stt,
-                    self.cleaning.clone(),
-                    order,
-                    at,
-                    state.voice.armed_try(),
-                ));
-            }
+            Action::Finish => self.end_clip(state, at, true),
         }
+    }
+
+    /// A hands-free clip that went quiet or ran long stops as a press would, but is saved without a paste: the user has likely moved on to another app.
+    fn stop_forgotten(&mut self, state: &AppState, id: u64) {
+        // A held clip's key is still down, and an older clip's ask can arrive after a newer one started.
+        if !self
+            .clip
+            .as_ref()
+            .is_some_and(|c| c.id == id && c.hands_free)
+        {
+            return;
+        }
+        tracing::info!("voice: stopped a forgotten hands-free clip");
+        self.stopped_alone.store(true, Ordering::SeqCst);
+        self.end_clip(state, Instant::now(), false);
+    }
+
+    fn end_clip(&mut self, state: &AppState, at: Instant, paste: bool) {
+        let Some(mut clip) = self.clip.take() else {
+            return;
+        };
+        if !clip.mic.end() {
+            return;
+        }
+        let id = clip.id;
+        let Some(stt) = clip.stt.take() else {
+            return yogurt_voice::show(id, PillState::Hidden);
+        };
+        yogurt_voice::show(id, PillState::Transcribing);
+        let deliver = match state.voice.armed_try() {
+            Some(kind) => Deliver::Try(kind),
+            None if paste => Deliver::Paste,
+            None => Deliver::Save,
+        };
+        let (pasted, turn) = oneshot::channel();
+        let order = match deliver {
+            // A long forgotten clip must not hold up the paste of the next one.
+            Deliver::Save => Order {
+                after: None,
+                _pasted: pasted,
+            },
+            _ => Order {
+                after: self.last_paste.replace(turn),
+                _pasted: pasted,
+            },
+        };
+        tokio::spawn(finish(
+            state.clone(),
+            clip,
+            stt,
+            self.cleaning.clone(),
+            order,
+            at,
+            deliver,
+        ));
     }
 
     fn interrupt(&self, i: Interrupt) -> bool {
@@ -558,7 +681,6 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// `released` is the key event that ended the clip, so the logged latency covers everything after it.
-/// With `tried`, the clip ended in the Try Voice field: it is cleaned up as for that kind of app and goes to the page instead of being pasted or saved.
 async fn finish(
     state: AppState,
     clip: Clip,
@@ -566,7 +688,7 @@ async fn finish(
     cleaning: Cleaning,
     order: Order,
     released: Instant,
-    tried: Option<Kind>,
+    deliver: Deliver,
 ) {
     let Clip {
         id,
@@ -624,13 +746,18 @@ async fn finish(
         cleanup,
         raw.clone(),
         dictionary,
-        move |s| match tried {
-            Some(kind) => s.style(kind),
-            None => s.style_for(yogurt_voice::frontmost().as_deref()),
+        move |s| match deliver {
+            Deliver::Try(kind) => s.style(kind),
+            // The app in front now has no tie to a clip that will not be pasted there.
+            Deliver::Save => s.style_for(None),
+            Deliver::Paste => s.style_for(yogurt_voice::frontmost().as_deref()),
         },
         || {
             // Only once the model runs, so a short clip never takes the slot from a longer one still cleaning up.
-            *lock(&cleaning) = Some(skip);
+            // A saved clip never takes it, so the hotkey and Esc reach the user's app.
+            if !matches!(deliver, Deliver::Save) {
+                *lock(&cleaning) = Some(skip);
+            }
             yogurt_voice::show(id, PillState::CleaningUp);
         },
         interrupt,
@@ -642,7 +769,7 @@ async fn finish(
         return yogurt_voice::show(id, PillState::Hidden);
     };
     // A try still reaches the page, which shows what was heard.
-    if cleaned.text.is_empty() && tried.is_none() {
+    if cleaned.text.is_empty() && !matches!(deliver, Deliver::Try(_)) {
         tracing::info!(clip_ms, "voice: only filler words, nothing pasted");
         return yogurt_voice::show(id, PillState::Hidden);
     }
@@ -651,7 +778,7 @@ async fn finish(
     if let Some(after) = after {
         let _ = after.await;
     }
-    if tried.is_some() {
+    if let Deliver::Try(_) = deliver {
         yogurt_voice::show(id, PillState::Pasted);
         tracing::info!(
             transcribe_ms,
@@ -671,37 +798,50 @@ async fn finish(
             },
         );
     }
-    let text = cleaned.text.clone();
-    let pasted = tokio::task::spawn_blocking(move || {
-        // Before the paste, which blocks for the clipboard restore, so the check lands with the text.
-        yogurt_voice::show(id, PillState::Pasted);
-        yogurt_voice::paste(&text)
-    })
-    .await;
-    drop(_pasted);
-    let pasted = match pasted {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::warn!(error = %e, "voice: paste task panicked");
-            return yogurt_voice::show(id, PillState::Hidden);
-        }
+    let (app_bundle_id, app_name) = if let Deliver::Paste = deliver {
+        let text = cleaned.text.clone();
+        let pasted = tokio::task::spawn_blocking(move || {
+            // Before the paste, which blocks for the clipboard restore, so the check lands with the text.
+            yogurt_voice::show(id, PillState::Pasted);
+            yogurt_voice::paste(&text)
+        })
+        .await;
+        drop(_pasted);
+        let pasted = match pasted {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(error = %e, "voice: paste task panicked");
+                return yogurt_voice::show(id, PillState::Hidden);
+            }
+        };
+        tracing::info!(
+            app = pasted.app_name.as_deref().unwrap_or("?"),
+            bundle_id = pasted.bundle_id.as_deref().unwrap_or("?"),
+            release_to_paste_ms = pasted.posted_at.duration_since(released).as_millis() as u64,
+            transcribe_ms,
+            engine,
+            cleanup = cleaned.kind,
+            cleanup_ms = cleaned.ms,
+            clip_ms,
+            words = yogurt_db::dictations::word_count(&cleaned.text),
+            "voice: pasted"
+        );
+        (pasted.bundle_id, pasted.app_name)
+    } else {
+        drop(_pasted);
+        tracing::info!(
+            transcribe_ms,
+            engine,
+            cleanup = cleaned.kind,
+            clip_ms,
+            "voice: saved a forgotten clip without pasting"
+        );
+        (None, None)
     };
-    tracing::info!(
-        app = pasted.app_name.as_deref().unwrap_or("?"),
-        bundle_id = pasted.bundle_id.as_deref().unwrap_or("?"),
-        release_to_paste_ms = pasted.posted_at.duration_since(released).as_millis() as u64,
-        transcribe_ms,
-        engine,
-        cleanup = cleaned.kind,
-        cleanup_ms = cleaned.ms,
-        clip_ms,
-        words = yogurt_db::dictations::word_count(&cleaned.text),
-        "voice: pasted"
-    );
     let row = yogurt_db::dictations::NewDictation {
         created_at: started_at,
-        app_bundle_id: pasted.bundle_id,
-        app_name: pasted.app_name,
+        app_bundle_id,
+        app_name,
         hands_free,
         audio_ms: clip_ms as i64,
         raw_text: raw,
@@ -715,7 +855,17 @@ async fn finish(
         output_tokens: cleaned.usage.map(|u| u.output_tokens),
         cost_usd: cleaned.cost_usd,
     };
-    save(&state, row).await;
+    let kept = save(&state, row).await;
+    if let Deliver::Save = deliver {
+        yogurt_voice::show(
+            id,
+            match kept {
+                Some(true) => PillState::Saved,
+                Some(false) => PillState::Error("Stopped, history is off"),
+                None => PillState::Error("Could not save"),
+            },
+        );
+    }
 }
 
 /// The text, the ms it took, and the engine as `dictations.stt_engine` records it, or `None` for a clip with no speech.
@@ -879,36 +1029,100 @@ async fn clean_up(
 }
 
 /// Always counts in the stats. The text is kept unless the retention is Never, and older text is trimmed.
-/// The text was already pasted, so a failure here only logs.
-async fn save(state: &AppState, row: yogurt_db::dictations::NewDictation) {
+/// Whether the text was kept, or `None` when the save failed, which only logs: the text was pasted, or the pill reports it.
+async fn save(state: &AppState, row: yogurt_db::dictations::NewDictation) -> Option<bool> {
     let db = state.db.clone();
     let saved = tokio::task::spawn_blocking(move || {
-        let retention = yogurt_db::settings::load_general(&db)?.voice_retention;
-        yogurt_db::dictations::insert(
-            &db,
-            row,
-            retention != yogurt_db::settings::VoiceRetention::Never,
-        )
+        let keep = yogurt_db::settings::load_general(&db)?.voice_retention
+            != yogurt_db::settings::VoiceRetention::Never;
+        yogurt_db::dictations::insert(&db, row, keep).map(|d| (d, keep))
     })
     .await;
-    match saved {
-        Ok(Ok(d)) => crate::ws::send_event(
-            &state.app_events_tx,
-            crate::ws::WsEvent::DictationSaved { id: d.id },
-        ),
-        Ok(Err(e)) => tracing::warn!(error = %e, "voice: could not save the dictation"),
-        Err(e) => tracing::warn!(error = %e, "voice: saving the dictation panicked"),
-    }
+    let kept = match saved {
+        Ok(Ok((d, keep))) => {
+            crate::ws::send_event(
+                &state.app_events_tx,
+                crate::ws::WsEvent::DictationSaved { id: d.id },
+            );
+            Some(keep)
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "voice: could not save the dictation");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "voice: saving the dictation panicked");
+            None
+        }
+    };
     trim_history(state).await;
+    kept
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Never runs with `tried` off: that would paste into whatever window has focus.
-    #[tokio::test]
-    async fn a_clip_ended_in_the_try_field_goes_to_the_page_and_is_never_saved() {
+    /// White noise that webrtc-vad hears as speech, as in `vad_segmenter.rs`.
+    fn speech(secs: usize) -> Vec<i16> {
+        (0..secs * SAMPLES_PER_SEC)
+            .map(|i| ((i % 251) as i16) * 64)
+            .collect()
+    }
+
+    /// Feeds `pcm` in 10 ms frames, as the mic does, and says whether any frame asked to stop.
+    fn hear(f: &mut Forgotten, pcm: &[i16]) -> bool {
+        let mut stop = false;
+        for frame in pcm.chunks(160) {
+            stop |= f.hear(frame);
+        }
+        stop
+    }
+
+    #[test]
+    fn a_clip_stops_after_30_s_of_quiet_and_keeps_a_second_of_it() {
+        let mut f = Forgotten::new();
+        let mut pcm = speech(2);
+        pcm.extend(vec![0; 29 * SAMPLES_PER_SEC]);
+        assert!(!hear(&mut f, &pcm));
+        let more = vec![0; 2 * SAMPLES_PER_SEC];
+        assert!(hear(&mut f, &more));
+        pcm.extend(more);
+        f.trim(&mut pcm);
+        assert!((3 * SAMPLES_PER_SEC..4 * SAMPLES_PER_SEC).contains(&pcm.len()));
+    }
+
+    #[test]
+    fn speech_restarts_the_quiet_count() {
+        let mut f = Forgotten::new();
+        assert!(!hear(&mut f, &vec![0; 25 * SAMPLES_PER_SEC]));
+        assert!(!hear(&mut f, &speech(1)));
+        assert!(!hear(&mut f, &vec![0; 25 * SAMPLES_PER_SEC]));
+    }
+
+    #[test]
+    fn a_keystroke_now_and_then_does_not_hold_a_quiet_clip_open() {
+        let mut f = Forgotten::new();
+        let mut stopped = false;
+        for _ in 0..8 {
+            stopped |= hear(&mut f, &speech(1)[..960]);
+            stopped |= hear(&mut f, &vec![0; 5 * SAMPLES_PER_SEC]);
+        }
+        assert!(stopped);
+    }
+
+    #[test]
+    fn a_clip_that_never_goes_quiet_stops_at_ten_minutes() {
+        let mut f = Forgotten::new();
+        let pcm = speech(600);
+        assert!(!hear(&mut f, &pcm[..pcm.len() - SAMPLES_PER_SEC]));
+        assert!(hear(&mut f, &pcm[pcm.len() - SAMPLES_PER_SEC..]));
+        let mut kept = pcm.clone();
+        f.trim(&mut kept);
+        assert_eq!(kept.len(), pcm.len());
+    }
+
+    fn test_state() -> (tempfile::TempDir, AppState) {
         let tmp = tempfile::tempdir().unwrap();
         let storage =
             Arc::new(crate::storage::Storage::init_at(&tmp.path().join("db.sqlite")).unwrap());
@@ -922,7 +1136,51 @@ mod tests {
             tmp.path().join("notes"),
         )
         .unwrap();
-        let mut events = state.app_events_tx.subscribe();
+        (tmp, state)
+    }
+
+    fn clip(id: u64, hands_free: bool) -> Clip {
+        Clip {
+            id,
+            _stop: std::sync::mpsc::channel().0,
+            pcm: tokio::spawn(async { vec![] }),
+            started_at: crate::routes::now_unix_ms(),
+            hands_free,
+            mic: MicOutcome::default(),
+            cleanup: None,
+            stt: None,
+            _busy: Arc::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_current_hands_free_clip_stops_when_forgotten() {
+        let (_tmp, state) = test_state();
+        let mut voice = Voice {
+            clip: Some(clip(1, false)),
+            ..Voice::default()
+        };
+        voice.stop_forgotten(&state, 1);
+        assert!(voice.clip.is_some(), "a held clip keeps recording");
+        voice.clip = Some(clip(2, true));
+        voice.stop_forgotten(&state, 1);
+        assert!(voice.clip.is_some(), "an older clip's ask stops nothing");
+        assert!(!voice.stopped_alone.load(Ordering::SeqCst));
+    }
+
+    const HEARD: &str = "um can you send me the deck before the meeting on wednesday";
+
+    /// Finishes a Deepgram clip that heard [`HEARD`], and returns its state and app events.
+    /// Never call it with [`Deliver::Paste`]: that would paste into whatever window has focus.
+    async fn finish_heard(
+        deliver: Deliver,
+    ) -> (
+        tempfile::TempDir,
+        AppState,
+        tokio::sync::broadcast::Receiver<serde_json::Value>,
+    ) {
+        let (tmp, state) = test_state();
+        let events = state.app_events_tx.subscribe();
         // "Um, can you send me the deck before the meeting on Wednesday?", spoken by macOS `say`.
         let wav = std::fs::read(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -934,21 +1192,13 @@ mod tests {
             .chunks_exact(2)
             .map(|b| i16::from_le_bytes([b[0], b[1]]))
             .collect();
-        let heard = "um can you send me the deck before the meeting on wednesday";
         let clip = Clip {
-            id: 1,
-            _stop: std::sync::mpsc::channel().0,
             pcm: tokio::spawn(async move { pcm }),
-            started_at: 0,
-            hands_free: false,
-            mic: MicOutcome::default(),
-            cleanup: None,
-            stt: None,
-            _busy: Arc::default(),
+            ..clip(1, matches!(deliver, Deliver::Save))
         };
         let stt = Stt::Deepgram(Streaming {
             model: "nova-3".into(),
-            task: tokio::spawn(async move { Ok(heard.to_string()) }),
+            task: tokio::spawn(async move { Ok(HEARD.to_string()) }),
         });
         let order = Order {
             after: None,
@@ -961,10 +1211,17 @@ mod tests {
             Cleaning::default(),
             order,
             Instant::now(),
-            Some(Kind::Email),
+            deliver,
         )
         .await;
 
+        (tmp, state, events)
+    }
+
+    #[tokio::test]
+    async fn a_clip_ended_in_the_try_field_goes_to_the_page_and_is_never_saved() {
+        let (_tmp, state, mut events) = finish_heard(Deliver::Try(Kind::Email)).await;
+        let heard = HEARD;
         let event = events.try_recv().unwrap();
         assert_eq!(event["type"], "voice_try");
         assert_eq!(event["raw"], heard);
@@ -982,20 +1239,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_forgotten_clip_is_saved_without_a_paste() {
+        let (_tmp, state, _events) = finish_heard(Deliver::Save).await;
+        let rows = yogurt_db::dictations::list(&state.db, &Default::default(), 10, 0)
+            .unwrap()
+            .dictations;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].raw_text, HEARD);
+        assert!(rows[0].hands_free);
+        assert_eq!(rows[0].app_name, None);
+    }
+
+    #[tokio::test]
     async fn save_counts_every_paste_but_keeps_text_only_within_the_retention() {
-        let tmp = tempfile::tempdir().unwrap();
-        let storage =
-            Arc::new(crate::storage::Storage::init_at(&tmp.path().join("db.sqlite")).unwrap());
-        let session =
-            Arc::new(crate::session::load_or_create(&tmp.path().join("session-token")).unwrap());
-        let state = AppState::in_memory(
-            crate::Mode::Release,
-            storage,
-            session,
-            7878,
-            tmp.path().join("notes"),
-        )
-        .unwrap();
+        let (_tmp, state) = test_state();
         let mut events = state.app_events_tx.subscribe();
         let now = crate::routes::now_unix_ms();
         let row = |created_at| yogurt_db::dictations::NewDictation {

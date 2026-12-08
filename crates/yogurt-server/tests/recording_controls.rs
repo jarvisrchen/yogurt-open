@@ -1,4 +1,4 @@
-//! REST contract tests for the controls on a live recording, `POST /api/meetings/:id/mic-muted` and `/paused`, mirroring `audio_device_switch.rs`.
+//! REST contract tests for the controls on a live recording, `POST /api/meetings/:id/mic-muted`, `/paused`, and `/bubble-hidden`, mirroring `audio_device_switch.rs`.
 //! No audio hardware or Screen Recording permission: only the not-found, not-recording, and no-token branches.
 
 use std::time::Duration;
@@ -6,7 +6,11 @@ use std::time::Duration;
 use yogurt_server::{run_with_config, Mode, RunConfig};
 
 /// Each control's route and a request body that turns it on.
-const CONTROLS: [(&str, &str); 2] = [("mic-muted", "muted"), ("paused", "paused")];
+const CONTROLS: [(&str, &str); 3] = [
+    ("mic-muted", "muted"),
+    ("paused", "paused"),
+    ("bubble-hidden", "hidden"),
+];
 
 async fn spawn_server() -> (
     std::net::SocketAddr,

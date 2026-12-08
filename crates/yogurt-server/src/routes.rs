@@ -69,6 +69,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/meetings/{id}/mic-muted", post(set_meeting_mic_muted))
         .route("/api/meetings/{id}/paused", post(set_meeting_paused))
+        .route(
+            "/api/meetings/{id}/bubble-hidden",
+            post(set_meeting_bubble_hidden),
+        )
         .route("/api/meetings/{id}/enhance", post(crate::enhance::enhance))
         .route(
             "/api/meetings/{id}/chat",
@@ -202,6 +206,10 @@ async fn start_meeting(State(state): State<AppState>, Path(id): Path<Uuid>) -> i
     .await
     .unwrap_or_default();
     let transcript_rx = state.meetings.subscribe(&id).await;
+    // A restart reuses the id, so a hide from its last recording must not carry over. A repeat start of the live one fails below and keeps its hide.
+    if state.meetings.active_recording().await != Some(id) {
+        state.bubble.set_hidden(id, false);
+    }
     match state
         .meetings
         .start(
@@ -313,6 +321,10 @@ pub(crate) async fn active_recording(State(state): State<AppState>) -> impl Into
         "mic_device": mic_device,
         "auto_stop_at": auto_stop_at,
         "paused_since": paused_since,
+        // Null where no bubble shows, so the page has no button that would do nothing.
+        "bubble_hidden": (cfg!(target_os = "macos")
+            && crate::detect::setting_enabled(&state.db, crate::bubble::SETTING_KEY))
+        .then(|| state.bubble.hidden(id)),
     });
     if let Some(engine) = stt {
         body["stt"] = json!(engine);
@@ -456,6 +468,39 @@ async fn set_meeting_paused(
         )
             .into_response(),
     }
+}
+
+#[derive(Deserialize)]
+struct SetBubbleHiddenRequest {
+    hidden: bool,
+}
+
+/// `POST /api/meetings/:id/bubble-hidden`: hide the meeting bubble for this recording only.
+async fn set_meeting_bubble_hidden(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<SetBubbleHiddenRequest>,
+) -> impl IntoResponse {
+    if state.meetings.get(&id).await.is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "meeting not found" })),
+        )
+            .into_response();
+    }
+    if state.meetings.active_recording().await != Some(id) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "meeting is not currently recording" })),
+        )
+            .into_response();
+    }
+    state.bubble.set_hidden(id, body.hidden);
+    (
+        StatusCode::OK,
+        Json(json!({ "status": "ok", "hidden": body.hidden })),
+    )
+        .into_response()
 }
 
 /// Idempotent. Dropping the supervisor makes the audio thread drop the AudioStream,

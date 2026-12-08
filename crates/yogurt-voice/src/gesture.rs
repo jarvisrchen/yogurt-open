@@ -71,6 +71,13 @@ impl Gesture {
     pub fn reset(&mut self) {
         self.state = State::Idle;
     }
+
+    /// The hands-free clip ended without the hotkey. A newer clip's hold is left alone.
+    pub fn leave_hands_free(&mut self) {
+        if self.state == State::HandsFree {
+            self.state = State::Idle;
+        }
+    }
 }
 
 /// While no clip records and a finished one is being cleaned up, the hotkey skips the wait and Esc cancels the paste.
@@ -87,6 +94,18 @@ mod tests {
     use super::*;
     use Action::*;
     use Key::*;
+
+    #[test]
+    fn leaving_hands_free_lets_the_next_press_start_and_keeps_a_hold() {
+        let t0 = Instant::now();
+        let mut g = Gesture::default();
+        g.on(HotkeyDown, t0);
+        g.on(HotkeyUp, t0 + Duration::from_millis(100));
+        g.leave_hands_free();
+        assert_eq!(g.on(HotkeyDown, t0 + Duration::from_secs(40)), Some(Start));
+        g.leave_hands_free();
+        assert_eq!(g.on(HotkeyUp, t0 + Duration::from_secs(41)), Some(Finish));
+    }
 
     fn run(steps: &[(u64, Key)]) -> Vec<Option<Action>> {
         let t0 = Instant::now();

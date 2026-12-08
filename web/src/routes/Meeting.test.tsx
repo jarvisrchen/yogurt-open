@@ -3,7 +3,7 @@
  * MicDevicePicker is stubbed with a prop-recording marker to assert its mount state and `recording` prop.
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor, act, within } from "@testing-library/react";
+import { render, screen, waitFor, act, within, fireEvent } from "@testing-library/react";
 import { MemoryRouter, Routes, Route, useLocation } from "react-router";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
@@ -61,6 +61,7 @@ const state = vi.hoisted(() => ({
     stt?: "cloud" | "local";
     auto_stop_at?: number | null;
     paused_since?: number | null;
+    bubble_hidden?: boolean | null;
   } | null,
 }));
 
@@ -460,6 +461,24 @@ describe("Meeting — recovers recording state on return", () => {
     vi.unstubAllGlobals();
   });
 
+  it("offers the bubble button on the live meeting only while Settings leaves the bubble on", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("{}")));
+    const live = { id: "meeting-live", title: "Weekly sync", started_at: Date.now() };
+    const name = "Hide the meeting bubble for this meeting";
+
+    state.activeRecording = { ...live, bubble_hidden: false };
+    const { unmount } = renderAt("/meeting/meeting-live");
+    await waitFor(() => expect(screen.getByRole("button", { name })).toBeInTheDocument());
+    unmount();
+
+    state.activeRecording = { ...live, bubble_hidden: null };
+    renderAt("/meeting/meeting-live");
+    await waitFor(() => expect(screen.getByRole("button", { name: /^pause$/i })).toBeInTheDocument());
+    expect(screen.queryByRole("button", { name })).toBeNull();
+
+    vi.unstubAllGlobals();
+  });
+
   it("shows Resume and a still grey dot when the live recording is paused", async () => {
     state.activeRecording = {
       id: "meeting-live",
@@ -611,7 +630,7 @@ describe("Meeting — header stays put once stopped (meeting still open)", () =>
       }),
     );
 
-    renderAt("/meeting/meeting-4");
+    const { qc } = renderAt("/meeting/meeting-4");
 
     await waitFor(() => {
       expect(
@@ -626,6 +645,11 @@ describe("Meeting — header stays put once stopped (meeting still open)", () =>
       "data-recording",
       "false",
     );
+    // No Pro slot is mounted here, so this is the button every free meeting gets.
+    const output = ["audio-devices", "output"];
+    qc.setQueryData(output, []);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh device list" }));
+    expect(qc.getQueryState(output)?.isInvalidated).toBe(true);
 
     vi.unstubAllGlobals();
   });

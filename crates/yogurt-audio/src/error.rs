@@ -20,7 +20,7 @@ pub enum AudioError {
     /// The marker's PID is dead but the OS may still be reclaiming its SCK/mic
     /// resources, so we fail fast instead of hanging inside SCK.
     #[error(
-        "a previous recording session ended abnormally (force-killed) and macOS may still be \
+        "a previous recording session crashed or was force-killed and macOS may still be \
          reclaiming its audio resources; wait a minute or two and try again"
     )]
     OrphanedSession,

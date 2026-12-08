@@ -22,6 +22,7 @@ describe("CopyUrlButton", () => {
 
       expect(writeText).toHaveBeenCalledWith(window.location.href);
       expect(button.querySelector("svg.lucide-check")).toBeInTheDocument();
+      expect(screen.getByRole("status")).toHaveTextContent("Copied");
 
       act(() => {
         vi.advanceTimersByTime(1500);
@@ -53,6 +54,31 @@ describe("CopyUrlButton", () => {
       }).not.toThrow();
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("copies the given URL instead of the page's", async () => {
+    render(<CopyUrlButton url="http://localhost:1/meeting/x/post" />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /copy meeting url/i }));
+    });
+    expect(writeText).toHaveBeenCalledWith("http://localhost:1/meeting/x/post");
+  });
+
+  it("shows the failure instead of a checkmark when the clipboard refuses", async () => {
+    writeText.mockRejectedValueOnce(new Error("denied"));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      render(<CopyUrlButton />);
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: /copy meeting url/i }));
+      });
+      const button = screen.getByRole("button", { name: "Couldn't copy meeting URL" });
+      expect(button.querySelector("svg.lucide-x")).toBeInTheDocument();
+      expect(button.querySelector("svg.lucide-check")).toBeNull();
+      expect(screen.getByRole("status")).toHaveTextContent("Couldn't copy");
+    } finally {
+      error.mockRestore();
     }
   });
 });

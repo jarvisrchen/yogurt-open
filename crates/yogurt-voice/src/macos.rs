@@ -63,12 +63,14 @@ pub enum TapError {
 
 /// Starts the hotkey tap on its own thread with its own run loop.
 /// `cleaning_up` says a finished clip waits on its cleanup, which turns the hotkey into Skip and Esc into Cancel.
+/// `stopped_alone` says, once, that the hands-free clip stopped without the hotkey, so the next press starts a clip and Esc reaches the app.
 /// While `recording` holds a live recorder, every key goes to it and reaches no app.
 /// It and `emit` run inside the tap callback, which macOS disables if it is slow, so they must only read a flag or hand the action off, and the recorder lock is held only for one event.
 pub fn spawn_tap(
     hotkey: SharedHotkey,
     recording: SharedRecorder,
     cleaning_up: impl Fn() -> bool + Send + 'static,
+    stopped_alone: impl Fn() -> bool + Send + 'static,
     emit: impl Fn(Action, Instant) + Send + 'static,
 ) -> Result<(), TapError> {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -79,6 +81,7 @@ pub fn spawn_tap(
                 hotkey,
                 recording,
                 cleaning_up: Box::new(cleaning_up),
+                stopped_alone: Box::new(stopped_alone),
                 emit: Box::new(emit),
                 current: Cell::new(None),
                 gesture: RefCell::default(),
@@ -137,6 +140,7 @@ struct Tap {
     hotkey: SharedHotkey,
     recording: SharedRecorder,
     cleaning_up: Box<dyn Fn() -> bool + Send>,
+    stopped_alone: Box<dyn Fn() -> bool + Send>,
     emit: Box<dyn Fn(Action, Instant) + Send>,
     /// The hotkey the gesture state belongs to.
     current: Cell<Option<Hotkey>>,
@@ -275,6 +279,9 @@ impl Tap {
     }
 
     fn feed(&self, key: Key, now: Instant) -> Option<Action> {
+        if (self.stopped_alone)() {
+            self.gesture.borrow_mut().leave_hands_free();
+        }
         let action = if !self.gesture.borrow().is_active() && (self.cleaning_up)() {
             while_cleaning_up(key)
         } else {

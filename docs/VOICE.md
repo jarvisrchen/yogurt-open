@@ -12,7 +12,7 @@ While you talk, a small pill at the bottom of the screen shows the mic level, an
 | You do | Voice does |
 | --- | --- |
 | Hold the hotkey for a quarter of a second or more, then let go | Pastes |
-| Tap the hotkey | Starts a hands-free recording for long dictation, and the pill swaps its red dot for a stop mark. The next press pastes. |
+| Tap the hotkey | Starts a hands-free recording for long dictation, and the pill swaps its red dot for a stop mark. The next press pastes. After 30 s with no speech, or at 10 minutes, the recording stops on its own and is saved to Voice history without a paste, in case it was forgotten. |
 | Press Esc, or another key while holding the hotkey | Cancels without pasting, so a shortcut such as Fn+arrow still works |
 | Say nothing | Pastes nothing |
 

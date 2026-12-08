@@ -8,19 +8,21 @@
 //! `manifest.tsv` holds `id<TAB>path` rows of 16 kHz mono 16-bit WAVs.
 //! `--vad` cuts each file with the meeting pipeline's `Segmenter` and decodes each utterance as a final, joined by spaces.
 //! Without it each file decodes whole, the way a Voice clip does.
+//! `--segments` implies `--vad` and prints one `id<TAB>start_s<TAB>level_db<TAB>ref_db<TAB>kept<TAB>text` row per utterance instead, run through the meeting's `QuietGate`, for tuning it on noisy clips.
 //! Prints `id<TAB>audio_s<TAB>decode_s<TAB>text` per file, and the load time and real-time factor to stderr.
 //! Run it under `/usr/bin/time -l` for peak memory.
 
 use std::time::Instant;
-use yogurt_stt::vad::{Segmenter, SegmenterEvent, SAMPLE_RATE_HZ};
+use yogurt_stt::vad::{level_db, QuietGate, Segmenter, SegmenterEvent, SAMPLE_RATE_HZ};
 use yogurt_stt::LocalModel;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [name, dir, manifest, rest @ ..] = args.as_slice() else {
-        anyhow::bail!("usage: stt_eval <model> <model dir> <manifest.tsv> [--vad]");
+        anyhow::bail!("usage: stt_eval <model> <model dir> <manifest.tsv> [--vad | --segments]");
     };
-    let vad = rest.iter().any(|a| a == "--vad");
+    let segments = rest.iter().any(|a| a == "--segments");
+    let vad = segments || rest.iter().any(|a| a == "--vad");
     let spec = yogurt_stt::models::find_any(name)
         .ok_or_else(|| anyhow::anyhow!("unknown model {name}"))?;
 
@@ -40,16 +42,37 @@ fn main() -> anyhow::Result<()> {
             let mut seg = Segmenter::new(SAMPLE_RATE_HZ);
             let mut parts = Vec::new();
             let mut on_event = |e| {
-                if let SegmenterEvent::Segment { pcm, .. } = e {
-                    parts.push(pcm);
+                if let SegmenterEvent::Segment { pcm, start_ms, .. } = e {
+                    parts.push((pcm, start_ms));
                 }
             };
             seg.push(&pcm, &mut on_event);
             // A second of silence flushes the last utterance, which a live meeting flushes with the pause after it.
             seg.push(&[0; SAMPLE_RATE_HZ], &mut on_event);
+            if segments {
+                let mut gate = QuietGate::default();
+                for (p, start_ms) in &parts {
+                    let text = model.transcribe(p, &[])?;
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let level = level_db(p);
+                    let reference = gate.reference_db();
+                    let kept = gate.keep(level, &text);
+                    println!(
+                        "{id}\t{:.2}\t{level:.1}\t{}\t{kept}\t{}",
+                        *start_ms as f64 / 1000.0,
+                        reference.map_or("-".into(), |r| format!("{r:.1}")),
+                        text.replace(['\t', '\n'], " ")
+                    );
+                }
+                audio_total += audio_s;
+                decode_total += t.elapsed().as_secs_f64();
+                continue;
+            }
             parts
                 .iter()
-                .map(|p| model.transcribe(p, &[]))
+                .map(|(p, _)| model.transcribe(p, &[]))
                 .collect::<anyhow::Result<Vec<_>>>()?
                 .join(" ")
         } else {

@@ -518,9 +518,9 @@ mod tests {
         };
         focus.set(true);
         assert!(shared.has_pages());
-        assert!(!shared.wanted(true, true));
+        assert!(!shared.wanted(Some(uuid::Uuid::nil()), true));
         drop(focus);
-        assert!(shared.wanted(true, true));
+        assert!(shared.wanted(Some(uuid::Uuid::nil()), true));
         assert!(!shared.has_pages());
     }
 

@@ -209,7 +209,7 @@ export function Library({ starredOnly = false, archivedOnly = false }: LibraryPr
 
   return (
     <>
-      <main className="flex-1 px-12 pt-10 pb-28 max-w-215">
+      <main className="flex-1 min-w-0 px-12 pt-10 pb-28 max-w-215">
         <div className="flex items-start justify-between mb-8">
           <Greeting count={totalMeetings} archived={archivedOnly} />
           <div className="flex items-center gap-2">

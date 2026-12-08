@@ -10,6 +10,8 @@ pub enum PillState {
     CleaningUp,
     /// Shows for [`PASTED_FOR`], then hides.
     Pasted,
+    /// "Saved to history" with the Pasted check, for a clip kept without a paste. Shows for [`ERROR_FOR`], long enough to read.
+    Saved,
     /// One line such as "Mic unavailable", shown for [`ERROR_FOR`], then hides.
     Error(&'static str),
 }

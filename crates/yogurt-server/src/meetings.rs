@@ -432,9 +432,7 @@ impl Registry {
                     Ok(s) => s,
                     Err(e) => {
                         if let Some(tx) = ready_tx_slot.take() {
-                            let _ = tx.send(Err(anyhow::Error::from(e).context(
-                                "failed to open audio capture (check Screen Recording permission)",
-                            )));
+                            let _ = tx.send(Err(anyhow::Error::from(e)));
                         }
                         return;
                     }

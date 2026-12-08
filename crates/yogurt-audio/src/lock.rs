@@ -1,6 +1,6 @@
 //! Orphaned-capture-session detection.
 //!
-//! A force-killed `yogurt` process skips `AudioStream::Drop`, so its SCK +
+//! A crashed or force-killed `yogurt` process skips `AudioStream::Drop`, so its SCK +
 //! cpal handles never get torn down, and macOS blocks the *next*
 //! `start_capture()` for several minutes reclaiming them. We can't shorten
 //! that OS-level reclaim, so instead we mark our own capture session with
@@ -64,7 +64,7 @@ fn acquire_at(path: &Path) -> Result<CaptureLock> {
             }
             tracing::warn!(
                 stale_pid = pid,
-                "orphaned capture marker - a previous yogurt process was likely force-killed \
+                "orphaned capture marker - a previous yogurt process likely crashed or was force-killed \
                  mid-recording; macOS may still be reclaiming its SCK/mic resources for \
                  several minutes"
             );

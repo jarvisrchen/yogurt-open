@@ -268,10 +268,10 @@ impl Pill {
     fn set(&self, state: PillState) {
         let hide_after = match state {
             PillState::Pasted => Some(PASTED_FOR),
-            PillState::Error(_) => Some(ERROR_FOR),
+            PillState::Error(_) | PillState::Saved => Some(ERROR_FOR),
             _ => None,
         };
-        // Pasted and Error restart their timer on a repeat, the rest have nothing to redo.
+        // A state with a hide timer restarts it on a repeat, the rest have nothing to redo.
         if state == self.state.get() && hide_after.is_none() {
             return;
         }
@@ -331,6 +331,7 @@ impl Pill {
         let busy = matches!(state, PillState::Transcribing | PillState::CleaningUp);
         let text = match state {
             PillState::Pasted => "Pasted",
+            PillState::Saved => "Saved to history",
             PillState::Error(t) => t,
             _ => "",
         };
@@ -346,7 +347,7 @@ impl Pill {
         let content_w = match state {
             PillState::Recording | PillState::HandsFree => mark_w + GAP + BARS_W,
             PillState::Transcribing | PillState::CleaningUp => BARS_W,
-            PillState::Pasted => 16.0 + GAP + text_w,
+            PillState::Pasted | PillState::Saved => 16.0 + GAP + text_w,
             PillState::Error(_) => mark_w + GAP + text_w,
             PillState::Hidden => 0.0,
         };
@@ -416,8 +417,9 @@ impl Pill {
             });
         }
 
-        self.check.setHidden(state != PillState::Pasted);
-        if state == PillState::Pasted {
+        let checked = matches!(state, PillState::Pasted | PillState::Saved);
+        self.check.setHidden(!checked);
+        if checked {
             self.check.setPosition(CGPoint::new(x + 8.0, mid));
             x += 16.0 + GAP;
         }

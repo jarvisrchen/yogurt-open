@@ -9,10 +9,13 @@ import { DeleteMeetingConfirm } from "./DeleteMeetingConfirm";
 import type { Label } from "../../lib/api/labels";
 import { LabelPicker } from "../labels/LabelPicker";
 import { Slot, slots } from "../../slots";
+import { CopyUrlButton } from "../CopyUrlButton";
 
 interface Props {
   id: string;
   title: string;
+  /** The path the row opens, so the copied link lands where a click would. */
+  to: string;
   starred: boolean;
   labels: Label[];
   archived?: boolean;
@@ -20,7 +23,7 @@ interface Props {
   isLive?: boolean;
 }
 
-export function MeetingCardActions({ id, title, starred, labels, archived = false, isLive = false }: Props) {
+export function MeetingCardActions({ id, title, to, starred, labels, archived = false, isLive = false }: Props) {
   const [open, setOpen] = useState(false);
   const [labelPickerOpen, setLabelPickerOpen] = useState(false);
   const wrapperRef = useRef<HTMLDivElement>(null);
@@ -60,8 +63,10 @@ export function MeetingCardActions({ id, title, starred, labels, archived = fals
     await revealMeetingInFinder(id);
   };
 
+  // Color only, so nothing shifts when the row is hovered.
+  const tone = "text-quiet group-hover:text-ink group-focus-within:text-ink";
   const iconButton =
-    "px-1.5 py-1 rounded-button focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue/40";
+    "px-1.5 py-1 rounded-button not-data-result:hover:bg-line/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue/40";
 
   return (
     <div
@@ -69,20 +74,11 @@ export function MeetingCardActions({ id, title, starred, labels, archived = fals
       className="relative shrink-0 flex items-center"
       onClick={(e) => e.stopPropagation()}
     >
-      <button
-        type="button"
-        aria-label={starred ? "Unstar meeting" : "Star meeting"}
-        aria-pressed={starred}
-        onClick={onToggleStar}
-        disabled={star.isPending}
-        className={`${iconButton} ${
-          starred
-            ? "text-straw"
-            : "text-mut hover:text-ink opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
-        }`}
-      >
-        <Star size={16} className={starred ? "fill-current" : undefined} aria-hidden />
-      </button>
+      <CopyUrlButton
+        url={new URL(to, window.location.origin).href}
+        idleTone={tone}
+        className={iconButton}
+      />
       <button
         type="button"
         aria-label="Edit labels"
@@ -94,9 +90,19 @@ export function MeetingCardActions({ id, title, starred, labels, archived = fals
           setLabelPickerOpen((o) => !o);
           setOpen(false);
         }}
-        className={`${iconButton} text-mut hover:text-ink opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100`}
+        className={`${iconButton} ${tone}`}
       >
         <Tag size={16} aria-hidden />
+      </button>
+      <button
+        type="button"
+        aria-label={starred ? "Unstar meeting" : "Star meeting"}
+        aria-pressed={starred}
+        onClick={onToggleStar}
+        disabled={star.isPending}
+        className={`${iconButton} ${starred ? "text-straw" : tone}`}
+      >
+        <Star size={16} className={starred ? "fill-current" : undefined} aria-hidden />
       </button>
       <LabelPicker
         meetingId={id}
@@ -116,7 +122,7 @@ export function MeetingCardActions({ id, title, starred, labels, archived = fals
           setOpen((o) => !o);
           setLabelPickerOpen(false);
         }}
-        className={`${iconButton} text-mut hover:text-ink`}
+        className={`${iconButton} ${tone}`}
       >
         <MoreHorizontal size={18} aria-hidden />
       </button>

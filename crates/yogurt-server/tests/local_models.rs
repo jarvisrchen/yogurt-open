@@ -141,6 +141,17 @@ fn whisper_and_parakeet_run_in_one_process() {
     );
 }
 
+#[test]
+#[ignore = "needs Parakeet on disk"]
+fn parakeet_transcribes_a_dictation_longer_than_its_encoder_takes() {
+    let spec = models::lookup("parakeet-v3").unwrap();
+    let parakeet = LocalModel::load(spec, model("YOGURT_TEST_PARAKEET", spec)).unwrap();
+    let one = dictation();
+    let pcm: Vec<i16> = one.repeat(410 * 16_000 / one.len() + 1);
+    let text = parakeet.transcribe(&pcm, &[]).unwrap();
+    assert!(text.to_lowercase().matches("deck").count() > 50, "{text}");
+}
+
 /// The dictionary as the engines get it, the clip's names among made-up ones it never says.
 fn dictionary() -> Vec<String> {
     [
@@ -203,6 +214,41 @@ async fn whisper_spells_a_meeting_the_dictionarys_way() {
         finals.contains("Marivex") && finals.contains("Zorbal"),
         "{finals}"
     );
+}
+
+/// The dictation, then typing at 28 dB below it, synthesized from filtered noise bursts.
+/// Whisper decodes the typing as "Thank you." (large-v3-turbo) or "(clicking)" (small.en), and the quiet gate must drop it either way.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a whisper model on disk"]
+async fn whisper_drops_quiet_noise_in_a_meeting() {
+    use yogurt_stt::{AudioChunk, Channel, Stt};
+    let spec = models::lookup("small.en").unwrap();
+    let whisper = LocalModel::load(spec, model("YOGURT_TEST_WHISPER", spec)).unwrap();
+    let (audio_tx, audio_rx) = tokio::sync::broadcast::channel(16);
+    let (txn, mut events) = tokio::sync::broadcast::channel(64);
+    let session = tokio::spawn(async move { whisper.start(audio_rx, txn, &[]).await });
+    let mut pcm = dictation();
+    pcm.extend([0i16; 32_000]);
+    pcm.extend(wav("typing-noise.wav"));
+    pcm.extend([0i16; 32_000]);
+    audio_tx
+        .send(AudioChunk {
+            channel: Channel::Mic,
+            samples: pcm,
+            ts_ms: 0,
+        })
+        .unwrap();
+    drop(audio_tx);
+    session.await.unwrap().unwrap();
+    let mut finals = Vec::new();
+    while let Ok(ev) = events.recv().await {
+        if ev.is_final {
+            finals.push(ev.text);
+        }
+    }
+    eprintln!("whisper with quiet noise: {finals:?}");
+    assert_eq!(finals.len(), 1, "only the dictation survives: {finals:?}");
+    assert!(finals[0].to_lowercase().contains("deck"), "{finals:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

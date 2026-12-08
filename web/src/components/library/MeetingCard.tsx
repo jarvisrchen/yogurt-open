@@ -36,6 +36,9 @@ export function metaParts(m: MeetingSummary): { text: string; tone: "neutral" | 
   return parts;
 }
 
+// Past this, the chips would squeeze the title on a narrow window.
+const MAX_LABELS = 3;
+
 interface Props {
   meeting: MeetingSummary;
   // Passed down from the Library route so the list shares one poll.
@@ -64,6 +67,7 @@ export function MeetingCard({
     .map((p) => p.text)
     .join(" · ");
   const warnPart = parts.find((p) => p.tone === "warn");
+  const moreLabels = meeting.labels.slice(MAX_LABELS).map((l) => l.name).join(", ");
   // A live meeting opens the capture surface. The post view has no controls or live transcript.
   const to = isLive ? `/meeting/${meeting.id}` : `/meeting/${meeting.id}/post`;
   const morphing = useTransitionTouches(to);
@@ -92,7 +96,7 @@ export function MeetingCard({
         className={`shrink-0 flex items-center h-5.5 pr-0.5 ${
           selectionActive
             ? "opacity-100"
-            : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
+            : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"
         }`}
         // No preventDefault, so the label still toggles its checkbox natively.
         onClick={(e) => e.stopPropagation()}
@@ -111,29 +115,48 @@ export function MeetingCard({
         />
       </label>
       <div className="flex-1 min-w-0">
-        <div className="relative flex items-center gap-1.5 min-w-0">
-          <InlineTitle
-            key={meeting.title}
-            id={meeting.id}
-            title={meeting.title}
-            startedAt={meeting.started_at}
-            className={`block min-w-0 text-lead font-semibold text-ink truncate ${
-              swapped ? "motion-safe:animate-[fade-up_260ms_var(--ease-pop)_100ms_both]" : ""
-            }`}
-            viewTransitionName={morphing ? "meeting-title" : undefined}
-          />
-          {swapped && (
-            <span
-              aria-hidden
-              className="absolute left-0 top-0 max-w-full truncate text-lead font-semibold text-ink motion-safe:animate-old-out motion-reduce:hidden"
-            >
-              {renamedFrom}
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="relative min-w-0">
+            <InlineTitle
+              key={meeting.title}
+              id={meeting.id}
+              title={meeting.title}
+              startedAt={meeting.started_at}
+              className={`block min-w-0 max-w-full text-lead font-semibold text-ink truncate ${
+                swapped ? "motion-safe:animate-[fade-up_260ms_var(--ease-pop)_100ms_both]" : ""
+              }`}
+              viewTransitionName={morphing ? "meeting-title" : undefined}
+            />
+            {swapped && (
+              <span
+                aria-hidden
+                className="absolute left-0 top-0 max-w-full truncate text-lead font-semibold text-ink motion-safe:animate-old-out motion-reduce:hidden"
+              >
+                {renamedFrom}
+              </span>
+            )}
+          </div>
+          {meeting.labels.length > 0 && (
+            // Shrinks with the title, so long names truncate rather than push the title to nothing.
+            <span className="flex min-w-0 gap-1.5">
+              {meeting.labels.slice(0, MAX_LABELS).map((l) => (
+                <LabelChip key={l.id} label={l} size="sm" className="min-w-0 max-w-32" />
+              ))}
+              {moreLabels && (
+                <span
+                  className="shrink-0 inline-flex items-center rounded-pill px-2 py-1 text-caption font-medium leading-none bg-line/60 text-mut"
+                  title={moreLabels}
+                >
+                  +{meeting.labels.length - MAX_LABELS}
+                  <span className="sr-only"> more labels: {moreLabels}</span>
+                </span>
+              )}
             </span>
           )}
         </div>
         {hinted && <TitleHint meeting={meeting} hidden={isLive} onRenamed={setRenamedFrom} />}
         {isLive ? (
-          <div className="mt-1">
+          <div className="mt-1 flex items-center gap-x-2">
             <MetaPill tone={livePaused ? "neutral" : "warn"}>
               <span
                 aria-hidden="true"
@@ -141,25 +164,25 @@ export function MeetingCard({
               />
               {livePaused ? "Paused" : "Recording"}
             </MetaPill>
+            <EnginePill sttEngine={meeting.stt_engine} quiet />
+            <LlmPill llmModel={meeting.llm_model} quiet />
           </div>
         ) : (
-          <div className="mt-1 flex flex-wrap items-center gap-1.5">
+          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
             {caption && <span className="text-meta text-mut">{caption}</span>}
+            {/* Pre-column rows render nothing rather than a guessed "Local". */}
+            <EnginePill sttEngine={meeting.stt_engine} quiet />
+            <LlmPill llmModel={meeting.llm_model} quiet />
             {warnPart && <MetaPill tone="warn">{warnPart.text}</MetaPill>}
           </div>
         )}
       </div>
       <div className="flex items-center gap-1.5 shrink-0">
-        {meeting.labels.map((l) => (
-          <LabelChip key={l.id} label={l} size="sm" />
-        ))}
         <Slot of={slots.meetingCard} meeting={meeting} />
-        {/* Pre-column rows render nothing rather than a guessed "Local". */}
-        <EnginePill sttEngine={meeting.stt_engine} />
-        <LlmPill llmModel={meeting.llm_model} />
         <MeetingCardActions
           id={meeting.id}
           title={meeting.title}
+          to={to}
           starred={meeting.starred}
           labels={meeting.labels}
           archived={archived}

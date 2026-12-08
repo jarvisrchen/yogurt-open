@@ -1,7 +1,7 @@
 //! The meeting bubble's driver. The bubble floats over other apps while a meeting records and no Yogurt page has focus, and this decides when.
 //!
 //! Pages report focus over `/ws` (`{"type":"page_focus","focused":bool}`). The close button hides the bubble until a page has focus again,
-//! and Settings > General turns it off. A click brings back the app that last showed a Yogurt page, and `bubble_return` on `/ws` lets that page call attention to itself.
+//! the live meeting page's bubble button hides it for that recording, and Settings > General turns it off. A click brings back the app that last showed a Yogurt page, and `bubble_return` on `/ws` lets that page call attention to itself.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -18,6 +18,8 @@ pub struct BubbleShared {
     /// Those whose page has focus and is visible.
     focused: AtomicUsize,
     dismissed: AtomicBool,
+    /// The recording the bubble is hidden for, so the next one shows it again.
+    hidden_for: std::sync::Mutex<Option<uuid::Uuid>>,
 }
 
 impl BubbleShared {
@@ -51,10 +53,23 @@ impl BubbleShared {
         self.dismissed.store(true, Ordering::Relaxed);
     }
 
+    pub fn set_hidden(&self, id: uuid::Uuid, hidden: bool) {
+        let mut h = self.hidden_for.lock().unwrap();
+        if hidden {
+            *h = Some(id);
+        } else if *h == Some(id) {
+            *h = None;
+        }
+    }
+
+    pub fn hidden(&self, id: uuid::Uuid) -> bool {
+        *self.hidden_for.lock().unwrap() == Some(id)
+    }
+
     /// Whether the bubble should be up.
-    pub fn wanted(&self, recording: bool, enabled: bool) -> bool {
+    pub fn wanted(&self, recording: Option<uuid::Uuid>, enabled: bool) -> bool {
         self.focused.load(Ordering::Relaxed) == 0
-            && recording
+            && recording.is_some_and(|id| !self.hidden(id))
             && enabled
             && !self.dismissed.load(Ordering::Relaxed)
     }
@@ -178,11 +193,7 @@ pub fn spawn(state: AppState) {
                 continue;
             }
             let enabled = crate::detect::setting_enabled(&state.db, SETTING_KEY);
-            match step(
-                state.bubble.wanted(active.is_some(), enabled),
-                shown,
-                active,
-            ) {
+            match step(state.bubble.wanted(active, enabled), shown, active) {
                 Step::Show(id) => {
                     shown = Some(id);
                     sent = None;
@@ -367,16 +378,18 @@ async fn next_line(
 mod tests {
     use super::*;
 
+    const R: Option<uuid::Uuid> = Some(uuid::Uuid::from_u128(1));
+
     #[test]
     fn it_shows_only_while_recording_enabled_and_no_page_has_focus() {
         let b = BubbleShared::default();
-        assert!(b.wanted(true, true));
-        assert!(!b.wanted(false, true));
-        assert!(!b.wanted(true, false));
+        assert!(b.wanted(R, true));
+        assert!(!b.wanted(None, true));
+        assert!(!b.wanted(R, false));
         b.page_focus(false, true);
-        assert!(!b.wanted(true, true));
+        assert!(!b.wanted(R, true));
         b.page_focus(true, false);
-        assert!(b.wanted(true, true));
+        assert!(b.wanted(R, true));
     }
 
     #[test]
@@ -385,20 +398,34 @@ mod tests {
         b.page_focus(false, true);
         b.page_focus(false, true);
         b.page_focus(true, false);
-        assert!(!b.wanted(true, true));
+        assert!(!b.wanted(R, true));
         b.page_focus(true, true);
-        assert!(!b.wanted(true, true));
+        assert!(!b.wanted(R, true));
     }
 
     #[test]
     fn closing_it_lasts_until_a_page_has_focus_again() {
         let b = BubbleShared::default();
         b.dismiss();
-        assert!(!b.wanted(true, true));
+        assert!(!b.wanted(R, true));
         b.page_focus(false, true);
-        assert!(!b.wanted(true, true));
+        assert!(!b.wanted(R, true));
         b.page_focus(true, false);
-        assert!(b.wanted(true, true));
+        assert!(b.wanted(R, true));
+    }
+
+    #[test]
+    fn hiding_it_for_a_recording_leaves_the_next_one_alone() {
+        let b = BubbleShared::default();
+        let (this, next) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        b.set_hidden(this, true);
+        assert!(!b.wanted(Some(this), true));
+        assert!(b.wanted(Some(next), true));
+        // A stale page un-hiding another recording must not undo this one's hide.
+        b.set_hidden(next, false);
+        assert!(b.hidden(this));
+        b.set_hidden(this, false);
+        assert!(b.wanted(Some(this), true));
     }
 
     #[test]

@@ -28,7 +28,7 @@ curl -s http://localhost:7878/api/meetings/active -H "Authorization: Bearer $TOK
 | GET | `/api/health` | liveness | - |
 | GET | `/api/meetings` | one page of summaries, newest first (paging below) | `ctl meeting list` |
 | POST | `/api/meetings` | create (seedable, below) | `ctl meeting new` |
-| GET | `/api/meetings/search` | search, ranked, same paging as the list | `ctl meeting search` |
+| GET | `/api/meetings/search` | search, newest first, same paging as the list | `ctl meeting search` |
 | GET | `/api/meetings/active` | what's recording | `ctl status` |
 | GET | `/api/meetings/{id}` | full row | `ctl meeting show` |
 | PATCH | `/api/meetings/{id}` | update title/notes/star, or `archived: true\|false` (409 for the meeting being recorded) | - |
@@ -48,6 +48,7 @@ curl -s http://localhost:7878/api/meetings/active -H "Authorization: Bearer $TOK
 | POST | `/api/meetings/{id}/keep-recording` | dismiss the silence auto-stop warning | - |
 | POST | `/api/meetings/{id}/mic-muted` | mute/unmute mic | `ctl meeting mute` |
 | POST | `/api/meetings/{id}/paused` | pause or resume the whole recording: `{paused}` | `ctl meeting pause` |
+| POST | `/api/meetings/{id}/bubble-hidden` | hide or show the meeting bubble for this recording only: `{hidden}` | - |
 | POST | `/api/meetings/{id}/chat` | ask a question (streamed) | - |
 | POST | `/api/chat` | ask across all meetings: `{messages}`, NDJSON `{sources}` then `{delta}` lines | - |
 | GET | `/api/meetings/detected` | detected meeting | `ctl detect` |
@@ -83,7 +84,7 @@ curl -s http://localhost:7878/api/meetings/active -H "Authorization: Bearer $TOK
 | `archived` | `true` lists only archived meetings. Without it, archived meetings are left out. |
 
 `total` counts every match before `limit` and `offset`, and the filters run in SQL, so a filtered `total` is the filtered count.
-The list is ordered `started_at DESC, id DESC`. Search keeps its relevance ranking.
+The list and search are both ordered `started_at DESC, id DESC`.
 
 A `MeetingSummary` is `id`, `title`, `started_at`, `ended_at`, `starred`, `stt_engine`, `llm_model`, `has_enriched`, and `labels`.
 It carries no notes or transcript, so a page of 100 is about 40 KB.

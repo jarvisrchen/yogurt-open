@@ -6,6 +6,8 @@ import { TranscriptDock, type DockView } from "../components/TranscriptDock";
 import { AskExperience } from "../components/AskExperience";
 import { MicDevicePicker } from "../components/MicDevicePicker";
 import { MicMuteToggle } from "../components/MicMuteToggle";
+import { BubbleToggle } from "../components/BubbleToggle";
+import { RefreshDevicesButton } from "../components/RefreshDevicesButton";
 import { PauseToggle } from "../components/PauseToggle";
 import { buttonClassName } from "../components/Button";
 import { CopyUrlButton } from "../components/CopyUrlButton";
@@ -487,6 +489,16 @@ export function Meeting() {
             </div>
             <div className="flex flex-wrap items-center gap-2">
               {meetingId && <CopyUrlButton />}
+              {meetingId &&
+                recording &&
+                activeRecording.data?.id === meetingId &&
+                activeRecording.data.bubble_hidden != null && (
+                  <BubbleToggle
+                    meetingId={meetingId}
+                    hidden={activeRecording.data.bubble_hidden}
+                    onError={(m) => setErrorMessage(m)}
+                  />
+                )}
               {meetingId && !recording && (
                 <button
                   type="button"
@@ -536,9 +548,10 @@ export function Meeting() {
           {meetingId && (
             <div className="flex flex-col sm:flex-row gap-x-4 gap-y-2">
               <div className="flex-1 min-w-0 space-y-1.5">
-                <label className={`flex items-center h-5 ${LABEL}`}>
-                  Microphone
-                </label>
+                <div className="flex items-center h-5">
+                  <label className={LABEL}>Microphone</label>
+                  <RefreshDevicesButton className="ml-auto" />
+                </div>
                 <MicDevicePicker meetingId={meetingId} recording={recording} />
                 <MicMuteToggle meetingId={meetingId} recording={recording} />
               </div>
