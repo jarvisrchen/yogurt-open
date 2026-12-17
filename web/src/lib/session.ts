@@ -43,6 +43,9 @@ export async function bearerFetch(
     headers.set("Content-Type", "application/json");
   }
   const res = await fetch(input, { ...init, headers });
+  if (res.status === 402 && (await res.clone().json().catch(() => null))?.code === "pro_required") {
+    window.dispatchEvent(new Event("yogurt:pro-required"));
+  }
   if (res.status === 403 && (await res.clone().text()) === "forbidden: bad token") {
     await reloadIfTokenChanged(token);
   }

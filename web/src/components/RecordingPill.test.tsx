@@ -9,6 +9,9 @@ const state = vi.hoisted(() => ({
     | null,
 }));
 
+vi.mock("../lib/entitlements", async (orig) => ({
+  ...(await orig<object>()), useEntitlements: () => ({ pro: false, loading: false }),
+}));
 vi.mock("../lib/api/meetings", () => ({
   useActiveRecording: () => ({ data: state.active, isLoading: false, error: null }),
 }));

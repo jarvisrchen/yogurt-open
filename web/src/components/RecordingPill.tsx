@@ -1,11 +1,13 @@
 import { useEffect, useState } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { useActiveRecording } from "../lib/api/meetings";
+import { slots } from "../slots";
 
 /** Hidden on the live view of the same recording, where "return to recording" is noise. */
 export function RecordingPill() {
   const { data } = useActiveRecording();
   const location = useLocation();
+  const pill = slots.useRecordingPill(data, location.pathname);
   const navigate = useNavigate();
   const [now, setNow] = useState(() => Date.now());
 
@@ -19,7 +21,7 @@ export function RecordingPill() {
   }, [data]);
 
   if (!data) return null;
-  if (location.pathname === `/meeting/${data.id}`) return null;
+  if (location.pathname === `/meeting/${data.id}` || pill?.hidden) return null;
 
   const paused = data.paused_since != null;
   const elapsedSec = Math.max(
@@ -33,13 +35,14 @@ export function RecordingPill() {
     <button
       type="button"
       onClick={() => navigate(`/meeting/${data.id}`)}
-      aria-label={paused ? "Return to paused recording" : "Return to recording"}
+      aria-label={paused ? "Return to paused recording" : pill?.status ?? "Return to recording"}
       className="flex items-center gap-2 px-3 py-1.5 bg-card border border-line rounded-full shadow-pop text-ui text-ink hover:border-straw transition-colors"
     >
       <span
         aria-hidden="true"
         className={`inline-block w-2 h-2 rounded-pill ${paused ? "bg-mut" : "bg-straw animate-recpulse"}`}
       />
+      {!paused && pill?.icon}
       <span className="font-medium truncate max-w-55">
         {data.title || "Recording"}
       </span>

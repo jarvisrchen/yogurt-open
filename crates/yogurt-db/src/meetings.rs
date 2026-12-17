@@ -876,6 +876,14 @@ impl MeetingRepo {
         })
     }
 
+    pub fn delete_unless_snapshots(&self, id: &str) -> Result<bool> {
+        Ok(self.db.conn().execute(
+            "DELETE FROM meetings WHERE id = ?1
+             AND NOT EXISTS (SELECT 1 FROM meeting_snapshots WHERE meeting_id = ?1)",
+            [id],
+        )? > 0)
+    }
+
     /// `Ok(true)` if a row was removed, `Ok(false)` for an unknown id. Cascades to `chat_messages` via the V003b FK rebuild.
     pub fn delete(&self, id: &str) -> Result<bool> {
         let id_owned = id.to_string();

@@ -97,7 +97,7 @@ export function VoiceSection({
 
       <div className="rounded-card border border-line bg-card p-5 space-y-4">
         <div className="space-y-1.5">
-          <div className="flex items-center gap-2 text-ui text-ink font-semibold">
+          <div id="setting-enable" className="flex items-center gap-2 text-ui text-ink font-semibold">
             <label className="flex items-center gap-2">
               <input
                 type="checkbox"
@@ -129,7 +129,7 @@ export function VoiceSection({
           error={saveHotkey.error}
         />
 
-        <div className="border-t border-line pt-4 mt-4 space-y-1.5">
+        <div id="setting-voice-mic" className="border-t border-line pt-4 mt-4 space-y-1.5">
           <label className={`block ${LABEL}`}>Microphone</label>
           <MicDevicePicker voice />
           <p className={CAPTION}>
@@ -139,7 +139,7 @@ export function VoiceSection({
         </div>
 
         {(v || status.isError) && (
-          <div className="border-t border-line pt-4 mt-4 space-y-1.5">
+          <div id="setting-permissions" className="border-t border-line pt-4 mt-4 space-y-1.5">
             <label className={`block ${LABEL}`}>Permissions</label>
             {!v ? (
               <ErrorLine error={status.error} prefix="Could not read the Accessibility status: " />
@@ -182,7 +182,7 @@ export function VoiceSection({
 
         <Slot of={slots.settingsRows.voice} />
 
-        <div className="border-t border-line pt-4 mt-4 space-y-2">
+        <div id="setting-history" className="border-t border-line pt-4 mt-4 space-y-2">
           <label htmlFor="voice-retention" className={`block ${LABEL}`}>
             History
           </label>
@@ -419,7 +419,7 @@ function ShortcutField({
   }, [recording, setRecording, qc]);
 
   return (
-    <div className="border-t border-line pt-4 mt-4 space-y-1.5">
+    <div id="setting-shortcut" className="border-t border-line pt-4 mt-4 space-y-1.5">
       <label className={`block ${LABEL}`}>Shortcut</label>
       {recording ? (
         <>

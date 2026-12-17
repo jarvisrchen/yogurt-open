@@ -60,7 +60,7 @@ export function STTPicker() {
         Changes apply to the next recording.
       </p>
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-      <article
+      <article id="setting-cloud"
         data-testid="cloud-stt-card"
         className={
           "rounded-card bg-card p-5 space-y-4 " +
@@ -97,7 +97,7 @@ export function STTPicker() {
           the provider.
         </p>
 
-        <div className="border-t border-line pt-4 mt-4 space-y-2">
+        <div id="setting-deepgram" className="border-t border-line pt-4 mt-4 space-y-2">
           <div className={LABEL}>
             Deepgram API key · stored locally
           </div>

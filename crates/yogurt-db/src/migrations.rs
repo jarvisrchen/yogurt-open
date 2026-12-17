@@ -58,6 +58,8 @@ fn migrations() -> Migrations<'static> {
         M::up(include_str!(
             "../migrations/V027__parakeet_ultra_default.sql"
         )),
+        M::up(include_str!("../migrations/V028__meeting_snapshots.sql")),
+        M::up(include_str!("../migrations/V029__snapshot_ocr.sql")),
     ])
 }
 

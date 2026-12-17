@@ -89,12 +89,10 @@ export function Settings() {
     <div className="flex min-h-screen bg-[var(--color-paper)]">
       <SidebarNav
         active={section}
-        onChange={(s) => navigate(`/settings/${s}`)}
-        providers={data.providers}
-        paths={data.paths}
-        voiceEnabled={data.general.voice_enabled}
+        onChange={(s, search) => navigate(`/settings/${s}`, { preventScrollReset: search })}
+        settings={data}
       />
-      <main className="flex-1 max-w-3xl px-10 py-8 space-y-10">
+      <main id="settings-content" className="flex-1 max-w-3xl px-10 py-8 space-y-10 outline-none">
         {section === "model" && (
           <section className="space-y-6">
             <header className="space-y-1">
@@ -154,7 +152,7 @@ export function Settings() {
               </div>
             )}
 
-            <div className="pt-4 border-t border-line space-y-3">
+            <div id="setting-preset" className="pt-4 border-t border-line space-y-3">
               <div className={`${LABEL} mb-2`}>
                 Clone a preset
               </div>

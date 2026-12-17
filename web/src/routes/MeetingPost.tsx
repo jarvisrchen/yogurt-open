@@ -18,6 +18,7 @@ import { ImportedFromLine, importedFrom } from "../components/ImportedFromLine";
 import { MeetingMetaPills } from "../components/MeetingMetaPills";
 import { DeleteMeetingConfirm } from "../components/library/DeleteMeetingConfirm";
 import { CopyUrlButton } from "../components/CopyUrlButton";
+import { StarButton } from "../components/library/StarButton";
 import { ensureSessionToken } from "../lib/session";
 import { HttpError } from "../lib/httpError";
 import { NotesSkeleton } from "../components/NotesSkeleton";
@@ -120,8 +121,9 @@ export function MeetingPost() {
   const [keeping, setKeeping] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [transcriptOpen, setTranscriptOpen] = useState(stateShape.dockRecap ?? false);
-  const liveRecap = useSettings().data?.general?.live_recap ?? false;
-  const recapInMain = useSettings().data?.general?.live_recap_placement === "main";
+  const settings = useSettings().data;
+  const liveRecap = settings?.general?.live_recap ?? false;
+  const recapInMain = settings?.general?.live_recap_placement === "main";
 
   const ws = useEnhanceProgress(meetingId, token);
   // The server emits `done` (clearing `ws.text`) before the enhance POST
@@ -146,6 +148,7 @@ export function MeetingPost() {
 
   // Reflects a rename from <InlineTitle> immediately; the GET below owns the initial load.
   const meetingCacheQuery = useMeeting(meetingId ?? undefined);
+  const starred = meetingCacheQuery.data?.starred ?? listed?.starred;
   const titleRef = useRef<HTMLSpanElement>(null);
   const displayTitle = meetingCacheQuery.data?.title ?? title ?? listed?.title;
   const shownStartedAt = startedAtUnixMs ?? listed?.started_at;
@@ -344,7 +347,7 @@ export function MeetingPost() {
     setEnrichedMd(response.enriched_md);
     if (response.llm_model) setLlmModel(response.llm_model);
     if (response.template) setTemplate(response.template);
-    setActiveDocument("enhanced");
+    setActiveDocument(response.kept_snapshots ? "notes" : "enhanced");
     setPreviewHold(null);
     setShowingVersion("new");
     refetchPrevious();
@@ -398,7 +401,7 @@ export function MeetingPost() {
           },
         );
         handleEnhanced(response);
-        if (response.too_short) setTooShort(true);
+        if (response.too_short && !response.kept_snapshots) setTooShort(true);
       } catch (e) {
         handleError(e instanceof Error ? e.message : "Enhance failed");
       } finally {
@@ -567,6 +570,10 @@ export function MeetingPost() {
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
         {meetingId && <CopyUrlButton />}
+        {meetingId && (
+          // Disabled until the row loads, since a click on a guessed state could unstar a starred meeting.
+          <StarButton id={meetingId} starred={starred ?? false} disabled={starred === undefined} />
+        )}
         {token && (
           <Slot of={slots.noteFormat} value={template} onChange={setTemplate} disabled={bannerVisible} />
         )}
@@ -666,6 +673,8 @@ export function MeetingPost() {
           </div>
         )}
 
+        <Slot of={slots.meetingAttachments} key={meetingId} meetingId={meetingId} />
+
         <div ref={documentRise.ref}>
           {enrichedMd === undefined && preview == null && !error ? (
             <NotesSkeleton className="yogurt-editor" />
@@ -686,6 +695,9 @@ export function MeetingPost() {
               }
               editable={activeDocument === "notes"}
               streaming={activeDocument === "enhanced" && preview != null}
+              renderDecorations={!bannerVisible && slots.meetingDecorations.length
+                ? (editor) => <Slot of={slots.meetingDecorations} key={meetingId} editor={editor} meetingId={meetingId} />
+                : undefined}
               onChange={activeDocument === "notes" ? handleEditorChange : undefined}
               onTranscriptLinkClick={
                 activeDocument === "enhanced"

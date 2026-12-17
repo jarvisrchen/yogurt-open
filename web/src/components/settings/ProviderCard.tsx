@@ -186,7 +186,7 @@ export function ProviderCard({
         </>
       )}
 
-      <div className="border-t border-line pt-4 mt-4 space-y-2">
+      <div id="setting-provider-key" className="border-t border-line pt-4 mt-4 space-y-2">
         {isCli ? (
           <TestKeyButton
             providerId={provider.id}

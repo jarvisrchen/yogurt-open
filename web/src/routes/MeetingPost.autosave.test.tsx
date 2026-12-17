@@ -60,6 +60,7 @@ vi.mock("../lib/api/meetings", () => ({
   // The header's delete button mounts DeleteMeetingConfirm, which
   // calls this hook on render even though these suites never click it.
   useDeleteMeeting: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useToggleStarred: () => ({ mutate: vi.fn(), isPending: false }),
   usePreviousEnhance: () => ({ data: null }),
   previousEnhanceKey: (id: string) => ["previous-enhance", id],
 }));

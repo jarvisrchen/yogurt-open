@@ -103,10 +103,11 @@ export function Meeting() {
   // `llm_model` stamp, so fall back to the active provider's model - the
   // one that *will* fuse these notes - the same way the STT pill falls
   // back to the active-recording poll before the row is refetched.
-  const activeProvider = useSettings().data?.providers.find((p) => p.is_active);
+  const settings = useSettings().data;
+  const activeProvider = settings?.providers.find((p) => p.is_active);
   const activeLlmModel = activeProvider && providerModelId(activeProvider);
-  const liveRecap = useSettings().data?.general?.live_recap ?? false;
-  const recapInMain = useSettings().data?.general?.live_recap_placement === "main";
+  const liveRecap = settings?.general?.live_recap ?? false;
+  const recapInMain = settings?.general?.live_recap_placement === "main";
   // Read at End, so the post page can reopen the dock on Recap.
   const dockOpenRef = useRef(false);
   const dockViewRef = useRef<DockView>("transcript");
@@ -557,6 +558,10 @@ export function Meeting() {
               </div>
               <Slot of={slots.meetingAudio} meetingId={meetingId} recording={recording} />
             </div>
+          )}
+          {meetingId && (
+            <Slot of={slots.meetingAttachments} key={meetingId} meetingId={meetingId}
+              recording={recording && !paused && !enhancing} active={activeRecording.data} />
           )}
         </header>
 

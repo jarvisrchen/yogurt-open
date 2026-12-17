@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Routes, Route } from "react-router";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -42,9 +42,11 @@ vi.mock("../lib/ws", () => ({
 const state = vi.hoisted(() => ({
   active: null as { id: string; title: string; started_at: number } | null,
   listed: undefined as Record<string, unknown> | undefined,
+  cached: undefined as Record<string, unknown> | undefined,
 }));
 
 const patchMock = vi.hoisted(() => vi.fn().mockResolvedValue({}));
+const starMock = vi.hoisted(() => vi.fn());
 async function fetchJson(url: string, init?: RequestInit) {
   const res = await fetch(url, init);
   if (!res.ok) throw new HttpError(res.status, `${res.status} ${res.statusText}: `);
@@ -71,13 +73,15 @@ vi.mock("../lib/api/meetings", async () => {
   meetingKey: (id: string) => ["meetings", id],
   listedMeeting: () => state.listed,
   meetingsKey: ["meetings"],
-  useMeeting: () => ({ data: undefined, isError: false }),
+  useMeeting: () => ({ data: state.cached, isError: false }),
   useUpdateMeetingTitle: () => ({ mutate: vi.fn() }),
   useActiveRecording: () => ({ data: state.active, isLoading: false, error: null }),
   useSetMeetingLabels: () => ({ mutate: vi.fn() }),
   // The header's delete button mounts DeleteMeetingConfirm, which
   // calls this hook on render even though these suites never click it.
   useDeleteMeeting: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useToggleStarred: () => ({ mutate: starMock, isPending: false }),
+  useDismissTitleSuggestions: () => ({ mutate: vi.fn() }),
   };
 });
 
@@ -405,6 +409,38 @@ describe("MeetingPost — before its GET returns", () => {
     } finally {
       state.listed = undefined;
     }
+  });
+
+  describe("the header star", () => {
+    const row = { id: MEETING_ID, title: "Design review", started_at: 1000, ended_at: 2000, labels: [] };
+    beforeEach(() => {
+      starMock.mockClear();
+      vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>(() => {})));
+    });
+    afterEach(() => {
+      state.listed = undefined;
+      state.cached = undefined;
+    });
+
+    it("stars from the Library row before the meeting loads", async () => {
+      state.listed = { ...row, starred: false };
+      renderPost();
+      fireEvent.click(await screen.findByRole("button", { name: "Star meeting" }));
+      expect(starMock).toHaveBeenCalledWith({ id: MEETING_ID, starred: true });
+    });
+
+    it("unstars from the loaded meeting over a stale Library row", async () => {
+      state.listed = { ...row, starred: false };
+      state.cached = { ...row, starred: true };
+      renderPost();
+      fireEvent.click(await screen.findByRole("button", { name: "Unstar meeting" }));
+      expect(starMock).toHaveBeenCalledWith({ id: MEETING_ID, starred: false });
+    });
+
+    it("holds its place but stays disabled on a deep link until the meeting loads", async () => {
+      renderPost();
+      expect(await screen.findByRole("button", { name: "Star meeting" })).toBeDisabled();
+    });
   });
 
   it("reads the meeting fresh even when a recent visit left it in the cache, so a reopen never shows notes from before a save", async () => {

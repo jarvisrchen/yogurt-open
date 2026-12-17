@@ -32,7 +32,7 @@ export function GeneralSection({ general }: GeneralSectionProps) {
       <h2 className="heading-section">General</h2>
 
       <div className="rounded-card border border-line bg-card p-5 space-y-5">
-        <div className="space-y-1.5">
+        <div id="setting-appearance" className="space-y-1.5">
           <label className={`block ${LABEL}`}>
             Appearance
           </label>
@@ -47,7 +47,7 @@ export function GeneralSection({ general }: GeneralSectionProps) {
           />
         </div>
 
-        <div className="border-t border-line pt-4 mt-4 space-y-1.5">
+        <div id="setting-port" className="border-t border-line pt-4 mt-4 space-y-1.5">
           <label className={LABEL}>
             Port
           </label>
@@ -75,7 +75,7 @@ export function GeneralSection({ general }: GeneralSectionProps) {
         </div>
 
         <div className="border-t border-line pt-4 mt-4 space-y-3">
-          <label className="flex items-center gap-2 text-ui text-ink">
+          <label id="setting-browser" className="flex items-center gap-2 text-ui text-ink">
             <input
               type="checkbox"
               defaultChecked={general.open_browser_on_start}
@@ -87,7 +87,7 @@ export function GeneralSection({ general }: GeneralSectionProps) {
             <span>Open browser on start</span>
           </label>
 
-          <label className="flex items-center gap-2 text-ui text-ink">
+          <label id="setting-detect" className="flex items-center gap-2 text-ui text-ink">
             <input
               type="checkbox"
               defaultChecked={general.meeting_detection}
@@ -97,7 +97,7 @@ export function GeneralSection({ general }: GeneralSectionProps) {
             <span>Offer to record when a meeting is detected</span>
           </label>
 
-          <label className="flex items-center gap-2 text-ui text-ink">
+          <label id="setting-focus" className="flex items-center gap-2 text-ui text-ink">
             <input
               type="checkbox"
               defaultChecked={general.meeting_detection_focus}
@@ -109,7 +109,7 @@ export function GeneralSection({ general }: GeneralSectionProps) {
             <span>Bring the installed yogurt app to the front when a meeting is detected</span>
           </label>
 
-          <label className="flex items-center gap-2 text-ui text-ink">
+          <label id="setting-stop" className="flex items-center gap-2 text-ui text-ink">
             <input
               type="checkbox"
               defaultChecked={general.meeting_auto_stop}
@@ -121,7 +121,7 @@ export function GeneralSection({ general }: GeneralSectionProps) {
             <span>Stop recording automatically when the meeting ends</span>
           </label>
 
-          <label className="flex items-center gap-2 text-ui text-ink">
+          <label id="setting-bubble" className="flex items-center gap-2 text-ui text-ink">
             <input
               type="checkbox"
               defaultChecked={general.meeting_bubble}
@@ -149,7 +149,7 @@ export function GeneralSection({ general }: GeneralSectionProps) {
             or close it until you are back in yogurt.
           </p>
 
-          <NotificationPermissionControl />
+          {"Notification" in window && <div id="setting-notifications"><NotificationPermissionControl /></div>}
 
           {!isStandalone() && (
             <p className="text-meta text-mut">

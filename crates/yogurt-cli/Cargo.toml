@@ -42,7 +42,7 @@ dotenvy = { workspace = true }
 # settings store, and screen-recording permission from the real TCC check.
 yogurt-db = { path = "../yogurt-db", default-features = false }
 yogurt-audio = { path = "../yogurt-audio", default-features = false }
-yogurt-voice = { path = "../yogurt-voice" }
+yogurt-voice = { path = "../yogurt-voice", default-features = false }
 # `doctor` must resolve models the same way the app does, or it reports
 # "none downloaded" for a Homebrew-installed model the app is transcribing with.
 yogurt-stt = { path = "../yogurt-stt", features = ["local-stt"] }

@@ -28,7 +28,7 @@ export function AudioSection({ general }: AudioSectionProps) {
       <h2 className="heading-section">Audio</h2>
 
       <div className="rounded-card border border-line bg-card p-5 space-y-4">
-        <div className="space-y-1.5">
+        <div id="setting-input" className="space-y-1.5">
           <div className="flex items-center justify-between">
             <label className={LABEL}>
               Input device

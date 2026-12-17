@@ -60,7 +60,7 @@ export function CleanupField({
   );
 
   return (
-    <div className="border-t border-line pt-4 mt-4 space-y-2">
+    <div id="setting-cleanup" className="border-t border-line pt-4 mt-4 space-y-2">
       <label className="flex items-center gap-2 text-ui text-ink">
         <input
           type="checkbox"

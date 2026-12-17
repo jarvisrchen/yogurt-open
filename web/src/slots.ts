@@ -1,8 +1,9 @@
+import type { Editor } from "@tiptap/react";
 import type { QueryClient } from "@tanstack/react-query";
 import { createElement, type ComponentType, type ReactNode, type RefObject, type UIEvent } from "react";
 import type { RouteObject } from "react-router";
 import type { Label, LabelWithCount } from "./lib/api/labels";
-import type { Meeting, MeetingSummary } from "./lib/api/meetings";
+import type { ActiveRecording, Meeting, MeetingSummary } from "./lib/api/meetings";
 import type { AddWord } from "./components/voice/DictationCard";
 
 type List<P = object> = readonly ComponentType<P>[];
@@ -18,7 +19,7 @@ export interface SettingsSectionSlot {
 /** A listener on the Shell's one app-wide `/ws` socket. */
 export interface AppSocketSlot {
   /** Each time the socket opens, since frames sent while it was down are lost. */
-  open: (qc: QueryClient) => void;
+  open: (qc: QueryClient, reconnect: boolean) => void;
   frame: (type: string, frame: unknown, qc: QueryClient) => void;
 }
 
@@ -51,6 +52,10 @@ export interface DockRecap {
 
 export interface Slots {
   routes: RouteObject[];
+  /** Meeting windows open without the Library sidebar. */
+  meetingRoutes: RouteObject[];
+  useRecordingPill: (recording: ActiveRecording | null | undefined, path: string) =>
+    { hidden?: boolean; status?: string; icon?: ReactNode } | undefined;
   librarySidebar: { nav: List; groups: List };
   voiceSidebar: List;
   voicePage: List<{ filter: string | null; onShown: (s: VoiceShown | null) => void }>;
@@ -59,6 +64,8 @@ export interface Slots {
   settingsSections: readonly SettingsSectionSlot[];
   /** Keyed by settings section id. */
   settingsRows: Record<"model" | "audio" | "voice" | "general" | "about", List>;
+  meetingAttachments: List<{ meetingId: string; recording?: boolean; active?: ActiveRecording | null }>;
+  meetingDecorations: List<{ meetingId: string; editor: Editor }>;
   meetingPostActions: List<{ meetingId: string; meeting?: Meeting }>;
   /** Beside Re-enhance: the note format it asks for, `"auto"` to let the model pick. */
   noteFormat: List<{ value: string; onChange: (value: string) => void; disabled?: boolean }>;
@@ -110,12 +117,16 @@ export interface Slots {
 
 const empty: Slots = {
   routes: [],
+  meetingRoutes: [],
+  useRecordingPill: () => undefined,
   librarySidebar: { nav: [], groups: [] },
   voiceSidebar: [],
   voicePage: [],
   useAddWord: () => undefined,
   settingsSections: [],
   settingsRows: { model: [], audio: [], voice: [], general: [], about: [] },
+  meetingAttachments: [],
+  meetingDecorations: [],
   meetingPostActions: [],
   noteFormat: [],
   enhanceCompare: [],

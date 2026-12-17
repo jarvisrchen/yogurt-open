@@ -41,7 +41,7 @@ export function TranscriptionField({ general, deepgramKey }: { general: General;
   const meetingsMissing = models.data?.some((m) => m.name === general.stt_model && !m.downloaded) ?? false;
 
   return (
-    <div className="border-t border-line pt-4 mt-4 space-y-2">
+    <div id="setting-voice-stt" className="border-t border-line pt-4 mt-4 space-y-2">
       <span id="voice-stt-label" className={`block ${LABEL}`}>
         Transcription
       </span>

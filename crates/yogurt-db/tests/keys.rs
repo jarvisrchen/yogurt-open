@@ -43,7 +43,13 @@ fn file_store_persists_with_0600_and_survives_reopen() {
     assert!(!path.exists(), "no file until the first write");
 
     store.set("a", "sk-one-1111").unwrap();
-    store.set("b", "sk-two-2222").unwrap();
+    store
+        .set_many(&[("a", "renewed"), ("b", "sk-two-2222")])
+        .unwrap();
+    assert_eq!(
+        store.get_pair("a", "b").unwrap(),
+        (Some("renewed".into()), Some("sk-two-2222".into()))
+    );
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 

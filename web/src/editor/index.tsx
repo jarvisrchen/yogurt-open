@@ -1,5 +1,5 @@
-import { useEditor, EditorContent } from "@tiptap/react";
-import { useEffect, useRef } from "react";
+import { useEditor, EditorContent, type Editor } from "@tiptap/react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { yogurtExtensions } from "./extensions";
 import { markdownToHtml, docToMarkdown } from "./markdown";
 
@@ -13,6 +13,7 @@ export interface YogurtEditorProps {
   /** Placeholder text never enters the document, so it cannot leak into notes_md or the LLM prompt. */
   placeholder?: string;
   streaming?: boolean;
+  renderDecorations?: (editor: Editor) => ReactNode;
 }
 
 export function YogurtEditor(props: YogurtEditorProps) {
@@ -103,6 +104,7 @@ export function YogurtEditor(props: YogurtEditorProps) {
       {...(streaming ? { "data-streaming": "" } : {})}
     >
       <EditorContent editor={editor} />
+      {editor && !editable && !streaming && props.renderDecorations?.(editor)}
     </div>
   );
 }

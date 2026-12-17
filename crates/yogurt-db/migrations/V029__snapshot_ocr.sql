@@ -1,0 +1,1 @@
+ALTER TABLE meeting_snapshots ADD COLUMN ocr_ready INTEGER NOT NULL DEFAULT 0;

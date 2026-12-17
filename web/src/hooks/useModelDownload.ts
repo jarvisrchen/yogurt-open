@@ -2,7 +2,7 @@
 // does not drop it. One app-wide `/ws` subscription in the Shell feeds it.
 // Only one download is tracked: frames for another model are ignored while one is shown,
 // and adopted when none is, so a download started elsewhere (another tab, `yogurt ctl`) still shows.
-import { useEffect, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useSyncExternalStore } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   cancelDownload,
@@ -17,6 +17,11 @@ import { applyImportEvent, applyImportStatus, type ImportEvent } from "./useGran
 import { voiceKey, voiceTryKey } from "../lib/api/voice";
 import { UPDATE_KEY, type UpdateStatus } from "../lib/api/update";
 import { slots } from "../slots";
+import { labelsKey } from "../lib/api/labels";
+import { activeRecordingKey, meetingsKey } from "../lib/api/meetings";
+import { settingsKey } from "../lib/api/settings";
+import { hasPro, LICENSE_KEY, proOf, today, useLicense, type License } from "../lib/entitlements";
+import { useDayNow } from "../components/voice/useDayNow";
 
 import type { DownloadState } from "../components/settings/modelTypes";
 export type { DownloadState } from "../components/settings/modelTypes";
@@ -153,6 +158,35 @@ async function reconcile() {
 /** Mounted once, in the Shell. The Granola import, Voice history, and `appSocket` slot frames share its one socket. */
 export function useModelDownloadEvents() {
   const qc = useQueryClient();
+  const pro = proOf(useLicense().data);
+  const expires = pro?.active && pro.expires;
+  const day = useDayNow();
+
+  const refreshLicense = useCallback(async (denied = false) => {
+    const before = qc.getQueryData<License | null>(LICENSE_KEY);
+    if (denied && !hasPro(before)) return;
+    // Invalidation alone reuses an in-flight first request, which can predate the license change.
+    void qc.cancelQueries({ queryKey: LICENSE_KEY, exact: true });
+    await qc.invalidateQueries({ queryKey: LICENSE_KEY });
+    // Library and Voice can already show Pro data while the first license is pending.
+    const changed = before === undefined || hasPro(before) !== hasPro(qc.getQueryData(LICENSE_KEY));
+    if (denied && !changed) return;
+    const keys = changed ? [meetingsKey, labelsKey, voiceKey, settingsKey] : [activeRecordingKey, settingsKey];
+    for (const queryKey of keys) {
+      void qc.cancelQueries({ queryKey });
+      void qc.invalidateQueries({ queryKey });
+    }
+  }, [qc]);
+
+  useEffect(() => {
+    if (!expires) return;
+    const check = () => {
+      if (today() > expires) void refreshLicense();
+    };
+    check();
+    window.addEventListener("focus", check);
+    return () => window.removeEventListener("focus", check);
+  }, [day, expires, refreshLicense]);
 
   useEffect(() => {
     let cancelled = false;
@@ -161,6 +195,9 @@ export function useModelDownloadEvents() {
     let stopFocus: (() => void) | undefined;
     const onModelsChanged = () =>
       qc.invalidateQueries({ queryKey: sttKeys.models });
+
+    const onProRequired = () => void refreshLicense(true);
+    window.addEventListener("yogurt:pro-required", onProRequired);
 
     const connect = async (isReconnect: boolean) => {
       let token: string;
@@ -177,14 +214,17 @@ export function useModelDownloadEvents() {
         `${proto}//${window.location.host}/ws?token=${encodeURIComponent(token)}`,
       );
       const socket = ws;
-      ws.onopen = () => {
+      ws.onopen = async () => {
         stopFocus?.();
         stopFocus = reportFocus(socket);
         importApi.status().then(applyImportStatus, () => {});
-        slots.appSocket.forEach((l) => l.open(qc));
-        if (!isReconnect) return;
-        onModelsChanged();
-        reconcile().catch(() => {});
+        if (isReconnect) {
+          onModelsChanged();
+          reconcile().catch(() => {});
+          await refreshLicense();
+          if (cancelled || ws !== socket) return;
+        }
+        slots.appSocket.forEach((l) => l.open(qc, isReconnect));
       };
       ws.onmessage = (event) => {
         let frame: unknown;
@@ -202,6 +242,8 @@ export function useModelDownloadEvents() {
           // A poll already in flight holds an older status, and would move the bar backwards when it lands.
           void qc.cancelQueries({ queryKey: UPDATE_KEY });
           qc.setQueryData(UPDATE_KEY, (frame as { status: UpdateStatus }).status);
+        } else if (type === "license_changed") {
+          void refreshLicense();
         } else if (type === "dictation_saved") {
           qc.invalidateQueries({ queryKey: voiceKey });
         } else if (type === "voice_try") {
@@ -220,6 +262,7 @@ export function useModelDownloadEvents() {
     return () => {
       cancelled = true;
       window.clearTimeout(retry);
+      window.removeEventListener("yogurt:pro-required", onProRequired);
       stopFocus?.();
       if (ws) {
         ws.onopen = null;
@@ -233,5 +276,5 @@ export function useModelDownloadEvents() {
         }
       }
     };
-  }, [qc]);
+  }, [qc, refreshLicense]);
 }

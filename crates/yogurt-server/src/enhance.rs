@@ -49,6 +49,7 @@ pub struct EnhanceResponse {
     /// The LLM/merge/persist pipeline was skipped, so `enriched_md` and `notes_file` are empty.
     #[serde(default)]
     pub too_short: bool,
+    pub kept_snapshots: bool,
     /// `None` when `too_short`.
     #[serde(default)]
     pub llm_model: Option<String>,
@@ -133,17 +134,17 @@ pub async fn enhance(
         let repo = state.meeting_repo.clone();
         let exporter = state.markdown_exporter.clone();
         let id = meeting_id.to_string();
-        let _ = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let kept_snapshots = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
             let Some(m) = repo.get(&id)? else {
-                return Ok(());
+                return Ok(false);
             };
             if m.enriched_md
                 .as_deref()
                 .is_some_and(|e| !e.trim().is_empty())
             {
-                return Ok(());
+                return Ok(false);
             }
-            if repo.delete(&id)? {
+            if repo.delete_unless_snapshots(&id)? {
                 let view = ExpMeeting {
                     id: &m.id,
                     title: &m.title,
@@ -154,10 +155,13 @@ pub async fn enhance(
                 if let Err(e) = exporter.remove(&view) {
                     tracing::warn!(?e, "too-short: could not remove markdown file");
                 }
+                return Ok(false);
             }
-            Ok(())
+            Ok(true)
         })
-        .await;
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         tracing::info!(
             event = "enhance_skipped_too_short",
             meeting_id = %meeting_id,
@@ -167,6 +171,7 @@ pub async fn enhance(
             enriched_md: String::new(),
             notes_file: String::new(),
             too_short: true,
+            kept_snapshots,
             llm_model: None,
             template: None,
         }));
@@ -613,6 +618,7 @@ pub async fn enhance(
         enriched_md,
         notes_file: notes_path.to_string_lossy().into_owned(),
         too_short: false,
+        kept_snapshots: false,
         llm_model: Some(llm_model),
         template: Some(template.to_string()),
     }))

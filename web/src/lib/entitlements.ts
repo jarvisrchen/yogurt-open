@@ -32,7 +32,7 @@ export async function fetchLicense(): Promise<License | null> {
 }
 
 export function useLicense() {
-  return useQuery({ queryKey: LICENSE_KEY, queryFn: fetchLicense, retry: false });
+  return useQuery({ queryKey: LICENSE_KEY, queryFn: fetchLicense, networkMode: "always", retry: false });
 }
 
 export function proOf(license: License | null | undefined): LicenseEntitlement | undefined {
@@ -62,9 +62,9 @@ export function updateEndsPro(license: License | null | undefined, now = today()
 
 /** What the stored license unlocks in this build. `pro` stays false while loading and on any error. */
 export function useEntitlements(): { pro: boolean; loading: boolean } {
-  const { data, isLoading } = useLicense();
+  const { data, isLoading, isError } = useLicense();
   return {
-    pro: hasPro(data),
+    pro: !isError && hasPro(data),
     loading: isLoading,
   };
 }

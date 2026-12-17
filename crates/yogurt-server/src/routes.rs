@@ -293,18 +293,17 @@ pub(crate) async fn active_recording(State(state): State<AppState>) -> impl Into
         None => ("Recording".to_string(), now_unix_ms()),
     };
     // Read the engine off the `Meeting`, not Settings, which may have changed mid-recording.
-    let (stt, mic_muted, mic_device, last_audible, paused_since) =
-        match state.meetings.get(&id).await {
-            Some(m) => (
-                *m.stt_engine.lock().await,
-                *m.mic_muted.lock().await,
-                m.mic_device.lock().await.clone(),
-                Some(m.last_audible_ms.load(std::sync::atomic::Ordering::Relaxed)),
-                Some(m.paused_since_ms.load(std::sync::atomic::Ordering::Relaxed))
-                    .filter(|&t| t != 0),
-            ),
-            None => (None, false, String::new(), None, None),
-        };
+    let meeting = state.meetings.get(&id).await;
+    let (stt, mic_muted, mic_device, last_audible, paused_since) = match &meeting {
+        Some(m) => (
+            *m.stt_engine.lock().await,
+            *m.mic_muted.lock().await,
+            m.mic_device.lock().await.clone(),
+            Some(m.last_audible_ms.load(std::sync::atomic::Ordering::Relaxed)),
+            Some(m.paused_since_ms.load(std::sync::atomic::Ordering::Relaxed)).filter(|&t| t != 0),
+        ),
+        None => (None, false, String::new(), None, None),
+    };
     let auto_stop_at = last_audible
         .filter(|_| crate::detect::auto_stop_enabled(&state.db))
         .and_then(|last| {

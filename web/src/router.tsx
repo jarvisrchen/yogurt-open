@@ -88,6 +88,7 @@ export const routes: RouteObject[] = [
       { path: "/meeting/new", lazy: pages.meeting },
       { path: "/meeting/:id", lazy: pages.meeting },
       { path: "/meeting/:id/post", lazy: pages.meetingPost },
+      ...slots.meetingRoutes,
       // A loader redirect resolves before anything renders, so a page transition lands on Transcription rather than on an empty redirect.
       { path: "/settings", loader: () => redirect("/settings/transcription") },
       { path: "/settings/:section/:view?", lazy: pages.settings },

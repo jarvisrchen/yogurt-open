@@ -13,7 +13,13 @@ use std::sync::{Mutex, RwLock};
 /// Implementations must be cheap to clone (or wrapped in `Arc`) since `AppState` holds `Arc<dyn ApiKeyStore>` and is cloned per request.
 pub trait ApiKeyStore: Send + Sync {
     fn get(&self, account: &str) -> Result<Option<String>>;
-    fn set(&self, account: &str, secret: &str) -> Result<()>;
+    /// Both values must come from the same revision of the store.
+    fn get_pair(&self, a: &str, b: &str) -> Result<(Option<String>, Option<String>)>;
+    fn set(&self, account: &str, secret: &str) -> Result<()> {
+        self.set_many(&[(account, secret)])
+    }
+    /// Related keys must persist together or leave the previous values intact.
+    fn set_many(&self, entries: &[(&str, &str)]) -> Result<()>;
     fn delete(&self, account: &str) -> Result<()>;
 
     /// The value as it is on disk now, for a secret another process may have rotated. In-memory stores have no other writer.
@@ -60,11 +66,15 @@ impl ApiKeyStore for MemoryKeyStore {
     fn get(&self, account: &str) -> Result<Option<String>> {
         Ok(self.inner.lock().unwrap().get(account).cloned())
     }
-    fn set(&self, account: &str, secret: &str) -> Result<()> {
-        self.inner
-            .lock()
-            .unwrap()
-            .insert(account.to_string(), secret.to_string());
+    fn get_pair(&self, a: &str, b: &str) -> Result<(Option<String>, Option<String>)> {
+        let map = self.inner.lock().unwrap();
+        Ok((map.get(a).cloned(), map.get(b).cloned()))
+    }
+    fn set_many(&self, entries: &[(&str, &str)]) -> Result<()> {
+        let mut map = self.inner.lock().unwrap();
+        for &(account, secret) in entries {
+            map.insert(account.to_owned(), secret.to_owned());
+        }
         Ok(())
     }
     fn delete(&self, account: &str) -> Result<()> {
@@ -104,7 +114,7 @@ impl FileKeyStore {
         }
     }
 
-    /// Re-reads the file, applies one change, writes atomically, and only then updates the in-memory map.
+    /// A failed write must leave the in-memory keys unchanged.
     /// Two processes changing the file at the same instant can still lose one write, because there is no file lock.
     fn update(&self, change: impl FnOnce(&mut BTreeMap<String, String>) -> bool) -> Result<()> {
         let mut map = self.map.write().unwrap();
@@ -159,9 +169,15 @@ impl ApiKeyStore for FileKeyStore {
     fn get(&self, account: &str) -> Result<Option<String>> {
         Ok(self.map.read().unwrap().get(account).cloned())
     }
-    fn set(&self, account: &str, secret: &str) -> Result<()> {
-        self.update(|m| {
-            m.insert(account.to_string(), secret.to_string());
+    fn get_pair(&self, a: &str, b: &str) -> Result<(Option<String>, Option<String>)> {
+        let map = self.map.read().unwrap();
+        Ok((map.get(a).cloned(), map.get(b).cloned()))
+    }
+    fn set_many(&self, entries: &[(&str, &str)]) -> Result<()> {
+        self.update(|map| {
+            for &(account, secret) in entries {
+                map.insert(account.to_owned(), secret.to_owned());
+            }
             true
         })
     }

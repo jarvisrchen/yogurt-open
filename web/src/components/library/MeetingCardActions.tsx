@@ -1,15 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { MoreHorizontal, Star, Tag } from "lucide-react";
-import {
-  copyMeetingMarkdown,
-  revealMeetingInFinder,
-  useToggleStarred,
-} from "../../lib/api/meetings";
+import { MoreHorizontal, Tag } from "lucide-react";
+import { copyMeetingMarkdown, revealMeetingInFinder } from "../../lib/api/meetings";
 import { DeleteMeetingConfirm } from "./DeleteMeetingConfirm";
 import type { Label } from "../../lib/api/labels";
 import { LabelPicker } from "../labels/LabelPicker";
 import { Slot, slots } from "../../slots";
 import { CopyUrlButton } from "../CopyUrlButton";
+import { StarButton } from "./StarButton";
 
 interface Props {
   id: string;
@@ -27,7 +24,6 @@ export function MeetingCardActions({ id, title, to, starred, labels, archived = 
   const [open, setOpen] = useState(false);
   const [labelPickerOpen, setLabelPickerOpen] = useState(false);
   const wrapperRef = useRef<HTMLDivElement>(null);
-  const star = useToggleStarred();
 
   useEffect(() => {
     if (!open) return;
@@ -48,10 +44,6 @@ export function MeetingCardActions({ id, title, to, starred, labels, archived = 
     e.stopPropagation();
   };
 
-  const onToggleStar = (e: React.MouseEvent) => {
-    stop(e);
-    star.mutate({ id, starred: !starred });
-  };
   const onCopy = async (e: React.MouseEvent) => {
     stop(e);
     setOpen(false);
@@ -94,16 +86,7 @@ export function MeetingCardActions({ id, title, to, starred, labels, archived = 
       >
         <Tag size={16} aria-hidden />
       </button>
-      <button
-        type="button"
-        aria-label={starred ? "Unstar meeting" : "Star meeting"}
-        aria-pressed={starred}
-        onClick={onToggleStar}
-        disabled={star.isPending}
-        className={`${iconButton} ${starred ? "text-straw" : tone}`}
-      >
-        <Star size={16} className={starred ? "fill-current" : undefined} aria-hidden />
-      </button>
+      <StarButton id={id} starred={starred} idleTone={tone} className={iconButton} />
       <LabelPicker
         meetingId={id}
         selected={labels}

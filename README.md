@@ -51,6 +51,7 @@ Yogurt Pro adds:
 - The archive.
 - Meeting stats.
 - The live recap, and switching the model during a meeting.
+- Meeting snapshots on macOS 14 or later, with manual and automatic capture, text search and images in Enhanced notes.
 - Picking a note format, and comparing a re-enhance with the notes it replaced.
 - Coding agents as your model: Claude Code, Cursor, OpenCode, Codex, and Copilot.
 - Your full Voice history and Voice stats.

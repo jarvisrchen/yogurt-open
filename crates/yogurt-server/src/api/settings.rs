@@ -591,7 +591,7 @@ async fn test_provider(
             Ok(c) => c,
             Err(e) => {
                 // A refusal's own text names Settings > Model, and its chain would only repeat it.
-                let msg = if is_pro_required(&e) {
+                let msg = if required_feature(&e).is_some() {
                     e.to_string()
                 } else {
                     format!("{e:#}")
@@ -769,22 +769,21 @@ enum Error {
     BadRequest(String),
     /// 502: a live probe against the provider failed.
     BadGateway(String),
-    /// 402 for a coding agent without Pro.
-    ProRequired,
+    ProRequired(&'static str),
 }
 
-fn is_pro_required(e: &anyhow::Error) -> bool {
-    matches!(
-        e.downcast_ref(),
-        Some(crate::api::ApiError::ProRequired { .. })
-    )
+fn required_feature(e: &anyhow::Error) -> Option<&'static str> {
+    match e.downcast_ref() {
+        Some(crate::api::ApiError::ProRequired { feature }) => Some(feature),
+        _ => None,
+    }
 }
 
 impl Error {
     /// [`Error::ProRequired`] when a Pro hook refused, `other` with the error's text otherwise.
     fn pro_or(e: anyhow::Error, other: impl FnOnce(String) -> Error) -> Error {
-        if is_pro_required(&e) {
-            Error::ProRequired
+        if let Some(feature) = required_feature(&e) {
+            Error::ProRequired(feature)
         } else {
             other(format!("{e:#}"))
         }
@@ -823,10 +822,9 @@ impl IntoResponse for Error {
                 Json(serde_json::json!({ "error": msg })),
             )
                 .into_response(),
-            Error::ProRequired => crate::api::ApiError::ProRequired {
-                feature: "coding_agents",
+            Error::ProRequired(feature) => {
+                crate::api::ApiError::ProRequired { feature }.into_response()
             }
-            .into_response(),
         }
     }
 }

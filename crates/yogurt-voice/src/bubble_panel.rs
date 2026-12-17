@@ -420,8 +420,8 @@ define_class!(
         }
 
         #[unsafe(method(mouseUp:))]
-        fn mouse_up(&self, _event: &NSEvent) {
-            with_bubble(|b| b.up());
+        fn mouse_up(&self, event: &NSEvent) {
+            with_bubble(|b| b.up(event));
         }
 
         #[unsafe(method(mouseMoved:))]
@@ -1467,7 +1467,6 @@ impl Bubble {
         )
     }
 
-    /// What the pointer at `m` is on. The close button and the buttons count only while hover shows them.
     fn target(&self, m: CGPoint) -> Option<Target> {
         if self.hover.get() && rect_contains(self.close_rect(), m) {
             return Some(Target::Close);
@@ -1692,8 +1691,10 @@ impl Bubble {
         if !press.moved && dx.hypot(dy) < DRAG_SLOP {
             return;
         }
-        press.moved = true;
-        self.press.set(Some(press));
+        if !press.moved {
+            press.moved = true;
+            self.press.set(Some(press));
+        }
         let target = (press.corner.0 + dx, press.corner.1 + dy);
         let screens = NSScreen::screens(self.mtm);
         let screen = screens
@@ -1708,7 +1709,7 @@ impl Bubble {
         self.place();
     }
 
-    fn up(&self) {
+    fn up(&self, _event: &NSEvent) {
         let Some(press) = self.press.take() else {
             return;
         };
@@ -1717,7 +1718,8 @@ impl Bubble {
             return emit(Event::Moved { right, bottom });
         }
         // A click counts only where it started.
-        if self.target(self.mouse()) != Some(press.target) {
+        let target = self.target(self.mouse());
+        if target != Some(press.target) {
             return;
         }
         match press.target {
@@ -1768,10 +1770,12 @@ impl Bubble {
             return;
         }
         *self.card.borrow_mut() = card;
-        if self.phase.get() != Phase::Shown || !self.fold.get().open {
+        if self.phase.get() != Phase::Shown {
             return;
         }
-        self.repaint(same && !reduce_motion());
+        if self.fold.get().open {
+            self.repaint(same && !reduce_motion());
+        }
     }
 
     /// The recap's age as the card would read it now.
@@ -1814,6 +1818,10 @@ impl Bubble {
             }
         }
         self.top_h.set(painted.top_h);
+        self.card_window.setFrame(CGRect::new(
+            CGPoint::new(card::SIDE, card::LAST),
+            CGSize::new(card::INNER, card::WINDOW_H),
+        ));
         self.card_h.set(painted.top_h + card::WINDOW_H + card::LAST);
         self.layout();
         CATransaction::commit();

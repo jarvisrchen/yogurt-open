@@ -118,6 +118,7 @@ export interface EnhanceResponse {
   template?: string | null;
   /** No notes and a trivial transcript: enhancing was skipped and `enriched_md` / `notes_file` are empty. */
   too_short?: boolean;
+  kept_snapshots?: boolean;
 }
 
 // Last-resort guard against a dead socket. The server owns liveness (60s stream-open and per-chunk idle

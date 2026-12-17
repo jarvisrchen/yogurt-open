@@ -631,3 +631,25 @@ html, body {
     animation: none !important;
   }
 }
+
+@keyframes setting-highlight {
+  0%, 60% {
+    background-color: var(--color-blsoft);
+    box-shadow: 0 0 0 6px var(--color-blsoft);
+    outline-color: var(--color-blue);
+  }
+}
+
+#settings-content [id^="setting-"]:focus {
+  border-radius: var(--radius-chip);
+  outline: 2px solid var(--color-blue);
+  outline-offset: 6px;
+
+  @media (prefers-reduced-motion: no-preference) {
+    animation: setting-highlight 2s var(--ease-pop);
+
+    &:not(:focus-visible) {
+      outline-color: transparent;
+    }
+  }
+}

@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "macOS glue for Yogurt Voice and the meeting bubble: the hotkey event tap, the paste, the two panels, and the AppKit main loop."
 
+[features]
+default = []
+pro = []
+
 [dependencies]
 thiserror = { workspace = true }
 tracing = { workspace = true }

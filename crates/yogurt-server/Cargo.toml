@@ -30,7 +30,7 @@ yogurt-llm = { path = "../yogurt-llm", default-features = false, features = ["lo
 futures-util = { workspace = true }
 yogurt-db = { path = "../yogurt-db", default-features = false }
 yogurt-granola = { path = "../yogurt-granola" }
-yogurt-voice = { path = "../yogurt-voice" }
+yogurt-voice = { path = "../yogurt-voice", default-features = false }
 uuid = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }

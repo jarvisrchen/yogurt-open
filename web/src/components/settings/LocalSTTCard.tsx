@@ -59,7 +59,7 @@ export function LocalSTTCard({
   const activateBlocked = !selectedModelDownloaded;
 
   return (
-    <article
+    <article id="setting-local"
       data-testid="local-stt-card"
       className={clsx(
         "rounded-card bg-card p-5 space-y-4 transition-colors",

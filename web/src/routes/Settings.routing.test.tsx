@@ -51,6 +51,7 @@ vi.mock("../lib/api/settings", () => {
     },
   };
   return {
+    useSettings: () => ({ data: fixture }),
     settingsApi: {
       get: vi.fn().mockResolvedValue(fixture),
       patch: vi.fn(),
@@ -94,6 +95,48 @@ function renderAt(initialEntry: string) {
 describe("Settings routing", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it("jumps to matching controls across sections and within the current one", async () => {
+    renderAt("/settings/audio");
+    await screen.findByText("Input device");
+    const input = screen.getByRole("combobox", { name: "Search settings" });
+    fireEvent.change(input, { target: { value: "DARK mode" } });
+    fireEvent.click(screen.getByRole("option", { name: "Appearance General" }));
+    await screen.findByText("Open browser on start");
+    expect(document.activeElement).toHaveAttribute("id", "setting-appearance");
+    expect(input).toHaveValue("");
+
+    fireEvent.change(input, { target: { value: "meeting detection" } });
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(screen.getByRole("option", { selected: true })).toHaveTextContent("Bring app to front");
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(document.activeElement).toHaveAttribute("id", "setting-focus");
+    expect(screen.getByRole("button", { name: "General" })).toHaveAttribute("aria-current", "page");
+  });
+
+  it("selects an exact section before an alias in another section", async () => {
+    renderAt("/settings/audio");
+    await screen.findByText("Input device");
+    const input = screen.getByRole("combobox", { name: "Search settings" });
+    fireEvent.change(input, { target: { value: "model" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(await screen.findByRole("heading", { name: "Model" })).toBeInTheDocument();
+  });
+
+  it("clears empty and matching results without navigating", async () => {
+    renderAt("/settings/general");
+    await screen.findByText("Open browser on start");
+    const input = screen.getByRole("combobox", { name: "Search settings" });
+    fireEvent.change(input, { target: { value: "missing setting" } });
+    expect(screen.getByRole("status")).toHaveTextContent("No matching settings");
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(input).toHaveValue("");
+    fireEvent.change(input, { target: { value: "mic" } });
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(input).toHaveFocus();
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(screen.getByRole("heading", { name: "General" })).toBeInTheDocument();
   });
 
   it("/settings/model renders the Model section", async () => {
