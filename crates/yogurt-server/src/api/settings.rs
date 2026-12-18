@@ -684,7 +684,7 @@ async fn list_provider_models(
     let draft = body.and_then(|b| b.api_key.clone());
 
     // A `cli` provider has no `/v1/models` and no key, so the catalog comes from the binary
-    // itself (`cursor-agent --list-models`, `opencode models`, `codex debug models`).
+    // itself (`cursor-agent --list-models`, `opencode models`, `codex debug models`, `agy models`).
     let provider = find_provider(&s, &id)?;
     if provider.adapter == providers::adapter::CLI {
         // No catalog (`claude`, `copilot`) is a 422 so the UI keeps the preset's static aliases.

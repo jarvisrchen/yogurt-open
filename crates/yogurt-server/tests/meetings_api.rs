@@ -791,24 +791,22 @@ async fn active_recording_serializes_stt_engine_and_mic_device_once_set() {
     let never_finishes = tokio::spawn(async { std::future::pending::<()>().await });
     *m.task.lock().await = Some(never_finishes);
     *m.stt_engine.lock().await = Some("cloud");
-    *m.mic_device.lock().await = "BlackHole 2ch".into();
 
     let app = yogurt_server::__test_router(state.clone());
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
 
-    let body: serde_json::Value = reqwest::Client::new()
-        .get(format!("http://{addr}/api/meetings/active"))
-        .bearer_auth(&token)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let client = reqwest::Client::new();
+    let active = "/api/meetings/active";
+    let (_, body) = get_json(&client, addr, &token, active).await;
     assert_eq!(body["id"], m.id.to_string());
     assert_eq!(body["stt"], "cloud");
+    assert_eq!(body.get("mic_device"), Some(&serde_json::Value::Null));
+    assert_eq!(body["mic_muted"], false);
+
+    *m.mic_device.lock().await = Some("BlackHole 2ch".into());
+    let (_, body) = get_json(&client, addr, &token, active).await;
     assert_eq!(body["mic_device"], "BlackHole 2ch");
 }
 

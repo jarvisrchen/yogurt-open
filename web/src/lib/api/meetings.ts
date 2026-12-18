@@ -397,8 +397,8 @@ export interface ActiveRecording {
   stt?: "cloud" | "local";
   /** `Channel::System` keeps recording while the mic is paused. */
   mic_muted: boolean;
-  /** The input device the mic capture opened, or switched to since. */
-  mic_device: string;
+  /** The live input name, or null when only system audio is being captured. */
+  mic_device: string | null;
   /** Unix ms at which the server stops this recording for silence. Non-null
    *  only during the warning window. */
   auto_stop_at: number | null;

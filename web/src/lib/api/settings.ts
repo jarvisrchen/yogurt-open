@@ -84,7 +84,7 @@ export type RecapPlacement = "dock" | "main";
 
 /**
  * `"cli"` is a local agent CLI (`yogurt_llm::CliClient`) with no base URL or key. `model` then holds
- * the CLI program id ("claude" | "cursor-agent" | "opencode" | "codex" | "copilot").
+ * the CLI program id ("claude" | "cursor-agent" | "opencode" | "codex" | "copilot" | "agy").
  */
 export type ProviderAdapter = "http" | "cli";
 

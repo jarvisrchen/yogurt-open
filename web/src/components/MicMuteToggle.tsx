@@ -21,6 +21,8 @@ export function MicMuteToggle({ meetingId, recording }: MicMuteToggleProps) {
   const qc = useQueryClient();
   const active = useActiveRecording();
   const muted = recording ? (active.data?.mic_muted ?? false) : false;
+  const systemOnly =
+    recording && active.data?.id === meetingId && active.data.mic_device === null;
 
   const setMuted = useMutation({
     mutationFn: (next: boolean) => audioApi.setMicMuted(meetingId, next),
@@ -28,11 +30,19 @@ export function MicMuteToggle({ meetingId, recording }: MicMuteToggleProps) {
   });
 
   const toggle = () => {
-    if (!recording || setMuted.isPending) return;
+    if (!recording || systemOnly || setMuted.isPending) return;
     setMuted.mutate(!muted);
   };
 
-  useKeyboardShortcut({ key: "m", ignoreWhenTyping: true, enabled: recording }, toggle);
+  useKeyboardShortcut({ key: "m", ignoreWhenTyping: true, enabled: recording && !systemOnly }, toggle);
+
+  if (systemOnly) {
+    return (
+      <p role="status" className="text-ui text-[var(--color-straw)]">
+        System audio only. Your voice won’t be recorded.
+      </p>
+    );
+  }
 
   return (
     <div>

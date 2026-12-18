@@ -38,8 +38,7 @@ struct Details {
 }
 
 pub async fn run(port_flag: Option<u16>, json_out: bool) -> Result<(), CtlError> {
-    let http = reqwest::Client::new();
-    let target = client::discover_for_status(&http, port_flag).await;
+    let target = client::discover_for_status(port_flag).await;
 
     let instances: Vec<Instance> = match target {
         StatusTarget::Explicit(port, Some(inst)) => {

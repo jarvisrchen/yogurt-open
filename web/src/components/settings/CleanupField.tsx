@@ -18,6 +18,7 @@ const SPEED: Record<string, string> = {
   "gemini-3.5-flash-lite": "About 0.85 s at any length",
   "deepseek-v4-flash": "About 1.3 to 1.8 s, near the 1.5 s first-word limit",
   "MiniMax-M3": "Thinks before it answers, so it misses the 1.5 s limit",
+  "MiniMax-M4": "Always thinks first, so it misses the 1.5 s limit",
 };
 
 export function CleanupField({

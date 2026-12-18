@@ -59,7 +59,9 @@ export function MicDevicePicker({ meetingId, recording = false, voice }: MicDevi
     },
     onSuccess: (device) => {
       if (recording) {
-        qc.setQueryData<ActiveRecording | null>(activeRecordingKey, (a) => a && { ...a, mic_device: device });
+        qc.setQueryData<ActiveRecording | null>(activeRecordingKey, (a) =>
+          a && a.id === meetingId ? { ...a, mic_device: device, mic_muted: false } : a,
+        );
       } else {
         setSavedDevice(device);
       }
@@ -83,6 +85,11 @@ export function MicDevicePicker({ meetingId, recording = false, voice }: MicDevi
     );
   }
 
+  const systemOnly = recording && liveDevice === null;
+  if (!voice && devices.data?.length === 0 && (!recording || !liveDevice)) {
+    return <span className="text-ui text-mut">No microphone connected</span>;
+  }
+
   const general = settings.data?.general;
   const fallback = devices.data?.find((d) => d.is_default)?.name ?? devices.data?.[0]?.name ?? "";
   const chosen = recording
@@ -90,8 +97,8 @@ export function MicDevicePicker({ meetingId, recording = false, voice }: MicDevi
     : (savedDevice ?? (voice ? general?.voice_input_device : general?.audio_input_device));
   const meetingsMicMissing =
     !!general?.audio_input_device && !devices.data?.some((d) => d.name === general.audio_input_device);
-  // In voice mode "" is a real choice, Same as meetings.
-  const effectiveValue = voice ? (chosen ?? "") : chosen || fallback;
+  // A newly connected input is only live after a successful switch.
+  const effectiveValue = voice || systemOnly ? (chosen ?? "") : chosen || fallback;
 
   return (
     <div className="flex items-center gap-1.5 w-full">
@@ -102,6 +109,7 @@ export function MicDevicePicker({ meetingId, recording = false, voice }: MicDevi
         disabled={setDevice.isPending}
         onChange={(e) => setDevice.mutate(e.target.value)}
       >
+        {systemOnly && <option value="" disabled>Select a microphone</option>}
         {voice && (
           <option value="">
             Same as meetings: {general?.audio_input_device || fallback}

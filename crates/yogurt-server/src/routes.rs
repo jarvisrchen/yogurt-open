@@ -302,7 +302,7 @@ pub(crate) async fn active_recording(State(state): State<AppState>) -> impl Into
             Some(m.last_audible_ms.load(std::sync::atomic::Ordering::Relaxed)),
             Some(m.paused_since_ms.load(std::sync::atomic::Ordering::Relaxed)).filter(|&t| t != 0),
         ),
-        None => (None, false, String::new(), None, None),
+        None => (None, false, None, None, None),
     };
     let auto_stop_at = last_audible
         .filter(|_| crate::detect::auto_stop_enabled(&state.db))

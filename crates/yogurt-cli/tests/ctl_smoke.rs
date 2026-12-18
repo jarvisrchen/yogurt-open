@@ -153,6 +153,32 @@ async fn status_against_running_server_prints_version_and_mode() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn status_ignores_proxy_and_certificate_settings_on_loopback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_guard, port) = spawn_server(tmp.path()).await;
+
+    // A readable PEM with invalid DER makes reqwest fail if it loads native roots.
+    let roots = tmp.path().join("roots.pem");
+    std::fs::write(
+        &roots,
+        "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    let output = ctl_cmd(port, tmp.path(), &["status", "--json"])
+        .env("SSL_CERT_FILE", roots)
+        .env_remove("SSL_CERT_DIR")
+        .env("HTTP_PROXY", "http://127.0.0.1:0")
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .assert()
+        .success();
+    let body: serde_json::Value = serde_json::from_str(&stdout_of(&output)).unwrap();
+    assert_eq!(body["instances"][0]["port"], port);
+    assert!(body["stt"].is_string());
+    assert!(body["microphone"].is_string());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn meeting_new_then_show_and_list() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let (_guard, port) = spawn_server(tmp.path()).await;

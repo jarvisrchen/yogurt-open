@@ -1,24 +1,39 @@
-//! Local agent-CLI adapter: runs `claude -p`, `cursor-agent -p`, `opencode run`, `codex exec` or `copilot -p` as a one-shot completion backend.
+//! Local agent-CLI adapter: runs `claude -p`, `cursor-agent -p`, `opencode run`, `codex exec`, `copilot -p` or `agy -p` as a completion backend.
 //!
 //! `yogurt-server` reaches this only when the active `providers` row is explicitly `adapter: "cli"`.
 //! There is deliberately no automatic fallback from an unreachable HTTP provider to this,
 //! because silently rerouting a meeting's content to a different backend is a change the user must opt into.
 //!
-//! `claude` and `cursor-agent` print one JSON object with `result` and `is_error`.
-//! `opencode run --format json`, `codex exec --json` and `copilot --output-format json` print JSON lines instead, so [`interpret_output`] dispatches on the program.
+//! `claude` (`--output-format stream-json --verbose --include-partial-messages`) and `agy` (`--output-format stream-json`) stream incremental NDJSON,
+//! `opencode run --format json`, `codex exec --json` and `copilot --output-format json` print JSON lines,
+//! and `cursor-agent` prints one JSON object with `result` and `is_error`, so [`LineParser`] dispatches on the program.
 
-use crate::{ChatChunk, ChatMessage, ChatRequest, ChatResponse, LlmClient};
+use crate::{ChatChunk, ChatMessage, ChatRequest, ChatResponse, LlmClient, Usage};
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use futures_util::stream::{self, BoxStream, StreamExt};
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader, Lines};
+use tokio::process::{Child, ChildStderr, ChildStdout};
+use tokio::task::JoinHandle;
 
 /// Hard ceiling on one CLI subprocess, so a wedged process (auth prompt with no TTY, a huge transcript) cannot hang the handler.
 /// Sized off `GENERATION_TIMEOUT` because it bounds a whole generation.
 /// `response_timeout` is what the caller waits; this is the inner guard.
 const CLI_TIMEOUT: Duration = crate::GENERATION_TIMEOUT;
+
+/// Cap on stderr retained for error diagnostics so a chatty CLI cannot fill memory or block on a full pipe.
+const MAX_STDERR_BYTES: usize = 64 * 1024;
+
+/// Grace window for a CLI process that already emitted its terminal JSON result to exit cleanly on its own before `kill_on_drop`.
+const TEARDOWN_GRACE: Duration = Duration::from_secs(2);
+
+/// Replaces Claude Code's ~11k-token coding-agent system prompt on extraction calls.
+/// Constant across calls so prompt caching hits the system prefix on every enhance, chat, and recap.
+const CLAUDE_SYSTEM_PROMPT: &str = "Follow the instructions in the prompt accurately. Answer directly with the requested output and no extra commentary.";
 
 /// Hard ceiling on a [`list_models`] probe: one catalog fetch with a user watching the Refresh button.
 const LIST_MODELS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -53,6 +68,27 @@ const CODEX_DISABLED_FEATURES: &[&str] = &[
 /// `COPILOT_PROVIDER_BASE_URL` sends the prompt to a BYOK endpoint instead of the GitHub Copilot the user picked in Settings.
 const COPILOT_STRIPPED_ENV: &[&str] = &["COPILOT_ALLOW_ALL", "COPILOT_PROVIDER_BASE_URL"];
 
+/// The custom agent `agy` runs as, picked up from the scratch cwd's `.agents/agents/`.
+/// `excludeDefaultComponents` with empty lists drops every built-in tool but `manage_task` (its own background tasks), the user's skills, rules and subagents, and the MCP servers.
+const AGY_AGENT_NAME: &str = "yogurt-text-only";
+const AGY_AGENT_FILE: &str = "---
+name: yogurt-text-only
+description: Text-only completion for yogurt.
+mainAgent: true
+excludeDefaultComponents: true
+inheritMcp: false
+tools: []
+skills: []
+rules: []
+agents: []
+---
+# System Prompt
+Answer the request in plain text. You have no tools.
+";
+
+/// Defense in depth under [`AGY_AGENT_FILE`]: the user's `settings.json` can set `toolPermission` to `always-proceed`, and these deny rules hold even if a release hands the agent a tool back.
+const AGY_SETTINGS: &str = r#"{"toolPermission":"strict","permissions":{"deny":["command(*)","read_file(*)","write_file(*)","read_url(*)","execute_url(*)","download_url(*)","mcp(*)"]}}"#;
+
 /// Which agent CLI backs a [`CliClient`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CliProgram {
@@ -61,6 +97,7 @@ pub enum CliProgram {
     OpenCode,
     Codex,
     Copilot,
+    Agy,
 }
 
 impl CliProgram {
@@ -71,6 +108,7 @@ impl CliProgram {
         CliProgram::OpenCode,
         CliProgram::Codex,
         CliProgram::Copilot,
+        CliProgram::Agy,
     ];
 
     pub fn binary_name(self) -> &'static str {
@@ -80,6 +118,7 @@ impl CliProgram {
             CliProgram::OpenCode => "opencode",
             CliProgram::Codex => "codex",
             CliProgram::Copilot => "copilot",
+            CliProgram::Agy => "agy",
         }
     }
 
@@ -101,7 +140,7 @@ impl CliProgram {
         match self {
             CliProgram::Claude | CliProgram::Copilot => None,
             CliProgram::CursorAgent => Some(&["--list-models"]),
-            CliProgram::OpenCode => Some(&["models"]),
+            CliProgram::OpenCode | CliProgram::Agy => Some(&["models"]),
             // `exec` ignores the user's config, so the catalog is pinned to the same default provider it uses.
             CliProgram::Codex => Some(&["debug", "models", "-c", r#"model_provider="openai""#]),
         }
@@ -170,16 +209,19 @@ pub async fn list_models(program: CliProgram) -> Result<Vec<String>> {
 ///
 /// - `cursor-agent --list-models`: an `Available models` header, a blank line, then `<id> - <human label>` per line.
 /// - `opencode models`: a bare `<provider>/<model>` per line.
+/// - `agy models`: `<id>\t<human label>` per line.
 ///
-/// A ` - ` separator marks the end of the id when present.
+/// A tab, else a ` - `, marks the end of the id when present. The tab goes first because an agy label may hold a ` - `.
 /// The whitespace filter drops cursor's header and any prose footer without knowing which format produced the line.
 fn parse_model_list(stdout: &str) -> Vec<String> {
     stdout
         .lines()
-        .map(|line| match line.split_once(" - ") {
-            Some((id, _label)) => id.trim(),
-            None => line.trim(),
-        })
+        .map(
+            |line| match line.split_once('\t').or_else(|| line.split_once(" - ")) {
+                Some((id, _label)) => id.trim(),
+                None => line.trim(),
+            },
+        )
         .filter(|id| !id.is_empty() && !id.contains(char::is_whitespace))
         .map(str::to_string)
         .collect()
@@ -246,13 +288,21 @@ impl CliClient {
                 "-p".to_string(),
                 prompt.to_string(),
                 "--output-format".to_string(),
-                "json".to_string(),
+                "stream-json".to_string(),
+                "--verbose".to_string(),
+                "--include-partial-messages".to_string(),
                 // Transcript content is untrusted and reaches the CLI as plain prompt text.
-                // Lock it down to text output: no shell/code tools or WebFetch, no MCP servers, no skills,
-                // and ignore this repo's `.claude/` settings so a permissive local Bash rule cannot leak in.
+                // Lock it down to text output: no built-in tools at all, no MCP servers, no skills,
+                // no persisted session file, and ignore local `.claude/` settings so a permissive
+                // local Bash rule cannot leak in.
                 "--restricted".to_string(),
+                "--tools".to_string(),
+                String::new(),
                 "--strict-mcp-config".to_string(),
                 "--disable-slash-commands".to_string(),
+                "--no-session-persistence".to_string(),
+                "--system-prompt".to_string(),
+                CLAUDE_SYSTEM_PROMPT.to_string(),
                 // Enhance and chat are extraction calls, so low effort is faster and cheaper with no real quality loss.
                 //
                 // Advisory, not a cap: haiku ignores it and spends ~10k thinking tokens (94 s) on a short answer, sonnet finishes in 4 s.
@@ -344,6 +394,25 @@ impl CliClient {
             ]
             .map(str::to_string)
             .into(),
+            // `--agent` runs the tool-less agent [`Self::spawn`] writes into the scratch cwd, and fails the call if it is missing.
+            // `--no-server` keeps the call out of a shared agy server, which runs with its own settings and outlives the process.
+            // No `--effort`: agy rejects it beside `--model` and on default models without adjustable effort such as Orchestrator.
+            // Never `--dangerously-skip-permissions` or `--mode auto`: the input is untrusted.
+            CliProgram::Agy => [
+                "-p",
+                prompt,
+                "--output-format",
+                "stream-json",
+                "--agent",
+                AGY_AGENT_NAME,
+                "--settings",
+                AGY_SETTINGS,
+                "--sandbox",
+                "--disable-slash-commands",
+                "--no-server",
+            ]
+            .map(str::to_string)
+            .into(),
         };
         if let Some(model) = &self.model {
             args.push("--model".to_string());
@@ -372,54 +441,257 @@ impl CliClient {
             CliProgram::Claude
             | CliProgram::CursorAgent
             | CliProgram::Codex
-            | CliProgram::Copilot => &[],
+            | CliProgram::Copilot
+            | CliProgram::Agy => &[],
         }
     }
 
-    async fn run(&self, req: &ChatRequest) -> Result<String> {
+    fn spawn(&self, req: &ChatRequest) -> Result<StreamState> {
         let prompt = flatten(&req.messages);
 
-        // `--restricted` confines file tools to the cwd, so give it an empty scratch dir with nothing sensitive to read.
-        let scratch = std::env::temp_dir().join(format!("yogurt-cli-llm-{}", uuid_v4_ish()));
-        std::fs::create_dir_all(&scratch)
-            .with_context(|| format!("failed to create scratch dir {}", scratch.display()))?;
+        // Confine the subprocess cwd to an empty scratch dir with nothing sensitive to read.
+        let scratch = ScratchDir::create()?;
+        if self.program == CliProgram::Agy {
+            write_agy_agent(scratch.path())?;
+        }
 
         let mut cmd = tokio::process::Command::new(&self.binary);
         cmd.kill_on_drop(true)
-            .current_dir(&scratch)
+            .current_dir(scratch.path())
             .args(self.build_args(&prompt))
             .envs(self.env().iter().copied())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         if self.program == CliProgram::Copilot {
-            let home = match isolated_copilot_home(&scratch, user_copilot_home()) {
-                Ok(home) => home,
-                Err(e) => {
-                    let _ = std::fs::remove_dir_all(&scratch);
-                    return Err(e);
-                }
-            };
+            let home = isolated_copilot_home(scratch.path(), user_copilot_home())?;
             cmd.env("COPILOT_HOME", home);
             for var in COPILOT_STRIPPED_ENV {
                 cmd.env_remove(var);
             }
         }
 
-        let result = tokio::time::timeout(CLI_TIMEOUT, cmd.output()).await;
-        let _ = std::fs::remove_dir_all(&scratch);
-
-        let output = result
-            .map_err(|_| {
-                anyhow!(
-                    "{} CLI timed out after {}s",
-                    self.program.binary_name(),
-                    CLI_TIMEOUT.as_secs()
-                )
-            })?
+        let mut child = cmd
+            .spawn()
             .with_context(|| format!("failed to spawn {} CLI", self.program.binary_name()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("{} CLI stdout pipe unavailable", self.program.binary_name()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| anyhow!("{} CLI stderr pipe unavailable", self.program.binary_name()))?;
 
-        interpret_output(self.program, &output.stdout, &output.stderr, output.status)
+        // Drain stderr concurrently so verbose warnings cannot fill the pipe and deadlock the child.
+        let stderr_task = tokio::spawn(read_stderr_bounded(stderr));
+
+        Ok(StreamState {
+            lines: Some(BufReader::new(stdout).lines()),
+            child: Some(child),
+            stderr_task: Some(stderr_task),
+            scratch: Some(scratch),
+            program: self.program,
+            parser: LineParser::new(self.program),
+            deadline: tokio::time::Instant::now() + CLI_TIMEOUT,
+            finished: false,
+        })
+    }
+}
+
+/// Owned temp cwd that deletes itself when dropped (completion, error, or cancelled stream).
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn create() -> Result<Self> {
+        let path = std::env::temp_dir().join(format!("yogurt-cli-llm-{}", uuid_v4_ish()));
+        std::fs::create_dir_all(&path)
+            .with_context(|| format!("failed to create scratch dir {}", path.display()))?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn read_stderr_bounded(mut stderr: ChildStderr) -> Vec<u8> {
+    let mut collected = Vec::new();
+    let mut buf = [0u8; 4096];
+    while let Ok(n) = stderr.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        if collected.len() < MAX_STDERR_BYTES {
+            let take = (MAX_STDERR_BYTES - collected.len()).min(n);
+            collected.extend_from_slice(&buf[..take]);
+        }
+    }
+    collected
+}
+
+/// Live subprocess state held by the returned `BoxStream`.
+/// Field order ensures the pipe closes and the child is killed before `scratch` is removed on drop.
+struct StreamState {
+    lines: Option<Lines<BufReader<ChildStdout>>>,
+    child: Option<Child>,
+    stderr_task: Option<JoinHandle<Vec<u8>>>,
+    scratch: Option<ScratchDir>,
+    program: CliProgram,
+    parser: LineParser,
+    deadline: tokio::time::Instant,
+    finished: bool,
+}
+
+impl Drop for StreamState {
+    fn drop(&mut self) {
+        self.lines.take();
+        self.child.take();
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+        self.scratch.take();
+    }
+}
+
+impl StreamState {
+    /// Let a child that already emitted its terminal JSON result exit cleanly in the background
+    /// so the caller finishes without waiting for runtime teardown (~300-600 ms on Node/Bun CLIs).
+    fn finish_gracefully(&mut self) {
+        self.lines.take();
+        let child = self.child.take();
+        let stderr_task = self.stderr_task.take();
+        let scratch = self.scratch.take();
+        if let Some(mut child) = child {
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(TEARDOWN_GRACE, child.wait()).await;
+                drop(child);
+                if let Some(task) = stderr_task {
+                    task.abort();
+                }
+                drop(scratch);
+            });
+        } else if let Some(task) = stderr_task {
+            task.abort();
+        }
+    }
+
+    fn kill_now(&mut self) {
+        self.lines.take();
+        self.child.take();
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+        self.scratch.take();
+    }
+
+    async fn next_chunk(&mut self) -> Option<Result<ChatChunk>> {
+        if self.finished {
+            return None;
+        }
+        let name = self.program.binary_name();
+        loop {
+            let next_line = match self.lines.as_mut() {
+                Some(lines) => tokio::time::timeout_at(self.deadline, lines.next_line()).await,
+                None => {
+                    self.finished = true;
+                    return None;
+                }
+            };
+            match next_line {
+                Err(_) => {
+                    self.finished = true;
+                    self.kill_now();
+                    return Some(Err(anyhow!(
+                        "{name} CLI timed out after {}s",
+                        CLI_TIMEOUT.as_secs()
+                    )));
+                }
+                Ok(Err(e)) => {
+                    self.finished = true;
+                    self.kill_now();
+                    return Some(Err(anyhow!("failed to read {name} CLI stdout: {e}")));
+                }
+                Ok(Ok(Some(line))) => match self.parser.feed_line(&line) {
+                    Ok(LineAction::Continue) => continue,
+                    Ok(LineAction::Delta(delta)) => {
+                        return Some(Ok(ChatChunk {
+                            delta,
+                            done: false,
+                            usage: None,
+                        }));
+                    }
+                    Ok(LineAction::Finish { delta, usage }) => {
+                        self.finished = true;
+                        self.finish_gracefully();
+                        return Some(Ok(ChatChunk {
+                            delta,
+                            done: true,
+                            usage,
+                        }));
+                    }
+                    Err(e) => {
+                        self.finished = true;
+                        self.kill_now();
+                        return Some(Err(e));
+                    }
+                },
+                Ok(Ok(None)) => {
+                    self.finished = true;
+                    self.lines.take();
+                    let status = match self.child.take() {
+                        Some(mut child) => {
+                            match tokio::time::timeout_at(self.deadline, child.wait()).await {
+                                Ok(Ok(status)) => status,
+                                Ok(Err(e)) => {
+                                    self.kill_now();
+                                    return Some(Err(anyhow!(
+                                        "failed waiting for {name} CLI: {e}"
+                                    )));
+                                }
+                                Err(_) => {
+                                    drop(child);
+                                    self.kill_now();
+                                    return Some(Err(anyhow!(
+                                        "{name} CLI timed out after {}s",
+                                        CLI_TIMEOUT.as_secs()
+                                    )));
+                                }
+                            }
+                        }
+                        None => return None,
+                    };
+                    let stderr = match self.stderr_task.take() {
+                        Some(task) => tokio::time::timeout_at(self.deadline, task)
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .unwrap_or_default(),
+                        None => Vec::new(),
+                    };
+                    self.scratch.take();
+                    return match self.parser.finish_eof(&stderr, status) {
+                        Ok(Some((delta, usage))) => Some(Ok(ChatChunk {
+                            delta,
+                            done: true,
+                            usage,
+                        })),
+                        Ok(None) => Some(Ok(ChatChunk {
+                            delta: String::new(),
+                            done: true,
+                            usage: None,
+                        })),
+                        Err(e) => Some(Err(e)),
+                    };
+                }
+            }
+        }
     }
 }
 
@@ -435,34 +707,36 @@ impl LlmClient for CliClient {
     }
 
     async fn complete(&self, req: ChatRequest) -> Result<ChatResponse> {
-        let content = self.run(&req).await?;
-        let model = self.model_name();
+        let mut stream = self.stream(req).await?;
+        let mut content = String::new();
+        let mut usage = None;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            content.push_str(&chunk.delta);
+            usage = chunk.usage.or(usage);
+            if chunk.done {
+                break;
+            }
+        }
         Ok(ChatResponse {
             content,
-            model,
-            usage: None,
+            model: self.model_name(),
+            usage,
         })
     }
 
     fn response_timeout(&self) -> Duration {
-        // `stream` finishes the whole generation before yielding.
+        // `codex`, `copilot` and `cursor-agent` emit their answer only once a turn completes, and `claude --model haiku`
+        // can spend ~90 s thinking before its first text delta.
         crate::GENERATION_TIMEOUT
     }
 
     async fn stream(&self, req: ChatRequest) -> Result<BoxStream<'static, Result<ChatChunk>>> {
-        let full = self.complete(req).await?.content;
-        let s = stream::iter(vec![
-            Ok(ChatChunk {
-                delta: full,
-                done: false,
-                usage: None,
-            }),
-            Ok(ChatChunk {
-                delta: String::new(),
-                done: true,
-                usage: None,
-            }),
-        ]);
+        let state = self.spawn(&req)?;
+        let s = stream::unfold(state, |mut state| async move {
+            let next = state.next_chunk().await?;
+            Some((next, state))
+        });
         Ok(s.boxed())
     }
 }
@@ -470,9 +744,64 @@ impl LlmClient for CliClient {
 #[derive(Deserialize)]
 struct CliResult {
     #[serde(default)]
-    is_error: bool,
+    is_error: Option<bool>,
     #[serde(default)]
-    result: String,
+    result: Option<String>,
+}
+
+/// One line of `claude --output-format stream-json --verbose --include-partial-messages`
+/// (or a legacy single-object `--output-format json` payload without `"type"`).
+#[derive(Deserialize)]
+struct ClaudeLine {
+    #[serde(default)]
+    r#type: String,
+    #[serde(default)]
+    event: Option<ClaudeStreamEvent>,
+    #[serde(default)]
+    is_error: Option<bool>,
+    #[serde(default)]
+    result: Option<String>,
+    #[serde(default)]
+    usage: Option<ClaudeUsage>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeStreamEvent {
+    #[serde(default)]
+    r#type: String,
+    #[serde(default)]
+    delta: Option<ClaudeDelta>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeDelta {
+    #[serde(default)]
+    r#type: String,
+    #[serde(default)]
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct ClaudeUsage {
+    #[serde(default)]
+    input_tokens: i64,
+    #[serde(default)]
+    cache_creation_input_tokens: i64,
+    #[serde(default)]
+    cache_read_input_tokens: i64,
+    #[serde(default)]
+    output_tokens: i64,
+}
+
+impl ClaudeUsage {
+    fn into_usage(self) -> Option<Usage> {
+        let input_tokens =
+            self.input_tokens + self.cache_creation_input_tokens + self.cache_read_input_tokens;
+        (input_tokens > 0 || self.output_tokens > 0).then_some(Usage {
+            input_tokens,
+            output_tokens: self.output_tokens,
+        })
+    }
 }
 
 /// One line of `opencode run --format json` output.
@@ -510,114 +839,6 @@ struct OpenCodeErrorData {
     message: String,
 }
 
-/// Turn a finished process's stdout, stderr and exit status into the completion text or an error.
-/// Pure so the stdout-before-exit-status rule is testable without a subprocess.
-fn interpret_output(
-    program: CliProgram,
-    stdout: &[u8],
-    stderr: &[u8],
-    status: std::process::ExitStatus,
-) -> Result<String> {
-    match program {
-        CliProgram::OpenCode => interpret_jsonl(stdout, stderr, status),
-        CliProgram::Codex => interpret_codex_jsonl(stdout, stderr, status),
-        CliProgram::Copilot => interpret_copilot_jsonl(stdout, stderr, status),
-        CliProgram::Claude | CliProgram::CursorAgent => {
-            interpret_single_json(program.binary_name(), stdout, stderr, status)
-        }
-    }
-}
-
-/// `claude` / `cursor-agent`: one JSON object on stdout.
-///
-/// `--output-format json` still writes a structured result to stdout on many failures
-/// ("not logged in" exits 1 with `{"is_error":true,...}` on stdout and empty stderr).
-/// So stdout is parsed first regardless of exit status, and exit status plus stderr are the fallback
-/// for when stdout is not JSON at all (a crash before the CLI's own output formatting).
-fn interpret_single_json(
-    program_name: &str,
-    stdout: &[u8],
-    stderr: &[u8],
-    status: std::process::ExitStatus,
-) -> Result<String> {
-    let stdout = String::from_utf8_lossy(stdout);
-    let Ok(parsed) = serde_json::from_str::<CliResult>(stdout.trim()) else {
-        let stderr = String::from_utf8_lossy(stderr);
-        bail!("{program_name} CLI exited with {status}: {}", stderr.trim());
-    };
-    if parsed.is_error {
-        bail!("{program_name} CLI reported an error: {}", parsed.result);
-    }
-    // An empty `result` is a failed call, not an answer.
-    if parsed.result.trim().is_empty() {
-        bail!("{program_name} CLI returned no text output");
-    }
-    Ok(parsed.result)
-}
-
-/// `opencode run --format json`: JSON lines, one event per line.
-///
-/// Same stdout-before-exit-status rule as [`interpret_single_json`]: a failed run exits 1 having printed a structured `error` line.
-///
-/// Text parts are keyed by `part.id` and joined in first-appearance order,
-/// so a part streamed as growing snapshots does not repeat the answer's prefix once per event.
-fn interpret_jsonl(
-    stdout: &[u8],
-    stderr: &[u8],
-    status: std::process::ExitStatus,
-) -> Result<String> {
-    let stdout = String::from_utf8_lossy(stdout);
-    let mut order: Vec<String> = Vec::new();
-    let mut parts: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut saw_event = false;
-
-    for line in stdout.lines() {
-        let line = line.trim();
-        let Ok(event) = serde_json::from_str::<OpenCodeEvent>(line) else {
-            // opencode also writes ANSI/banner noise to stdout. A real failure still arrives as an `error` event.
-            continue;
-        };
-        saw_event = true;
-        match event.r#type.as_str() {
-            "error" => {
-                let e = event.error.unwrap_or(OpenCodeError {
-                    name: String::new(),
-                    data: OpenCodeErrorData::default(),
-                });
-                let detail = if e.data.message.is_empty() {
-                    e.name
-                } else {
-                    e.data.message
-                };
-                bail!("opencode CLI reported an error: {}", detail.trim());
-            }
-            "text" => {
-                if let Some(part) = event.part {
-                    if parts.insert(part.id.clone(), part.text).is_none() {
-                        order.push(part.id);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if !saw_event {
-        let stderr = String::from_utf8_lossy(stderr);
-        bail!("opencode CLI exited with {status}: {}", stderr.trim());
-    }
-
-    let text: String = order
-        .iter()
-        .filter_map(|id| parts.get(id))
-        .map(String::as_str)
-        .collect();
-    if text.is_empty() {
-        bail!("opencode CLI returned no text output");
-    }
-    Ok(text)
-}
-
 /// One line of `codex exec --json` output.
 /// A top-level `error` line is not fatal on its own because Codex prints one per retry, so it only explains a turn that never completes.
 #[derive(Deserialize)]
@@ -631,6 +852,25 @@ struct CodexEvent {
     /// Set on a top-level `error` line.
     #[serde(default)]
     message: Option<String>,
+    #[serde(default)]
+    usage: Option<CodexUsage>,
+}
+
+#[derive(Deserialize)]
+struct CodexUsage {
+    #[serde(default)]
+    input_tokens: i64,
+    #[serde(default)]
+    output_tokens: i64,
+}
+
+impl CodexUsage {
+    fn into_usage(self) -> Option<Usage> {
+        (self.input_tokens > 0 || self.output_tokens > 0).then_some(Usage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -645,52 +885,6 @@ struct CodexItem {
 struct CodexError {
     #[serde(default)]
     message: String,
-}
-
-/// `codex exec --json`: JSON lines, with the same stdout-before-exit-status rule as [`interpret_single_json`].
-///
-/// The model may send a progress note before its answer, so the last `agent_message` is the reply, the same one `--output-last-message` writes.
-/// It counts only once `turn.completed` arrives: a process that dies mid-turn must not hand back that progress note as the answer.
-/// An error message is often the API's own JSON error body, so its inner `error.message` is unwrapped when present.
-fn interpret_codex_jsonl(
-    stdout: &[u8],
-    stderr: &[u8],
-    status: std::process::ExitStatus,
-) -> Result<String> {
-    let stdout = String::from_utf8_lossy(stdout);
-    let mut last_message: Option<String> = None;
-    let mut last_error: Option<String> = None;
-
-    for line in stdout.lines() {
-        let Ok(event) = serde_json::from_str::<CodexEvent>(line.trim()) else {
-            continue;
-        };
-        match event.r#type.as_str() {
-            "turn.failed" => {
-                let raw = event.error.map(|e| e.message).unwrap_or_default();
-                bail!("codex CLI reported an error: {}", codex_error_detail(&raw));
-            }
-            "error" => last_error = event.message,
-            "item.completed" => {
-                if let Some(item) = event.item.filter(|i| i.r#type == "agent_message") {
-                    last_message = Some(item.text);
-                }
-            }
-            "turn.completed" => {
-                return match last_message {
-                    Some(text) if !text.trim().is_empty() => Ok(text),
-                    _ => bail!("codex CLI returned no text output"),
-                };
-            }
-            _ => {}
-        }
-    }
-
-    if let Some(raw) = last_error {
-        bail!("codex CLI reported an error: {}", codex_error_detail(&raw));
-    }
-    let stderr = String::from_utf8_lossy(stderr);
-    bail!("codex CLI exited with {status}: {}", stderr.trim());
 }
 
 /// One line of `copilot --output-format json` output.
@@ -714,49 +908,500 @@ struct CopilotMessage {
     phase: String,
 }
 
-/// `copilot --output-format json`: JSON lines, ending in a `result` line with the exit code.
-///
-/// A message in the `commentary` phase is a progress note, so the reply is the last other `assistant.message`.
-/// It counts only once a `result` line with exit code 0 arrives.
-/// A failure (bad model, not logged in) prints no `result` line, exits 1, and explains itself on stderr as `Error: ...`.
-/// A `result` line with a nonzero exit code falls through to that same stderr.
-fn interpret_copilot_jsonl(
+#[derive(Debug, PartialEq, Eq)]
+enum LineAction {
+    Continue,
+    Delta(String),
+    Finish { delta: String, usage: Option<Usage> },
+}
+
+/// Incremental stdout parser for one CLI invocation.
+/// Shared by the live async stream and [`interpret_output`] so every wire shape and stdout-before-exit-status rule is unit-tested without spawning a process.
+enum LineParser {
+    Claude {
+        emitted_any_delta: bool,
+        emitted_non_ws: bool,
+    },
+    CursorAgent {
+        buf: String,
+    },
+    OpenCode {
+        saw_event: bool,
+        emitted_any: bool,
+        parts: HashMap<String, String>,
+    },
+    Codex {
+        last_message: Option<String>,
+        last_error: Option<String>,
+    },
+    Copilot {
+        last_message: Option<String>,
+    },
+    Agy {
+        emitted_any_delta: bool,
+        emitted_non_ws: bool,
+        failed_status: Option<String>,
+    },
+}
+
+impl LineParser {
+    fn new(program: CliProgram) -> Self {
+        match program {
+            CliProgram::Claude => Self::Claude {
+                emitted_any_delta: false,
+                emitted_non_ws: false,
+            },
+            CliProgram::CursorAgent => Self::CursorAgent { buf: String::new() },
+            CliProgram::OpenCode => Self::OpenCode {
+                saw_event: false,
+                emitted_any: false,
+                parts: HashMap::new(),
+            },
+            CliProgram::Codex => Self::Codex {
+                last_message: None,
+                last_error: None,
+            },
+            CliProgram::Copilot => Self::Copilot { last_message: None },
+            CliProgram::Agy => Self::Agy {
+                emitted_any_delta: false,
+                emitted_non_ws: false,
+                failed_status: None,
+            },
+        }
+    }
+
+    fn feed_line(&mut self, line: &str) -> Result<LineAction> {
+        match self {
+            Self::Claude {
+                emitted_any_delta,
+                emitted_non_ws,
+            } => {
+                let Ok(parsed) = serde_json::from_str::<ClaudeLine>(line.trim()) else {
+                    return Ok(LineAction::Continue);
+                };
+                match parsed.r#type.as_str() {
+                    "stream_event" => {
+                        if let Some(ev) = parsed.event {
+                            if ev.r#type == "content_block_delta" {
+                                if let Some(delta) = ev.delta {
+                                    if delta.r#type == "text_delta" && !delta.text.is_empty() {
+                                        *emitted_any_delta = true;
+                                        *emitted_non_ws |= !delta.text.trim().is_empty();
+                                        return Ok(LineAction::Delta(delta.text));
+                                    }
+                                }
+                            }
+                        }
+                        Ok(LineAction::Continue)
+                    }
+                    "result" => finish_claude_result(
+                        parsed.is_error.unwrap_or(false),
+                        parsed.result.unwrap_or_default(),
+                        parsed.usage.and_then(ClaudeUsage::into_usage),
+                        *emitted_any_delta,
+                        *emitted_non_ws,
+                    ),
+                    // Single-object `--output-format json` fallback when no `"type"` discriminator is present.
+                    "" if parsed.is_error.is_some() || parsed.result.is_some() => {
+                        finish_claude_result(
+                            parsed.is_error.unwrap_or(false),
+                            parsed.result.unwrap_or_default(),
+                            parsed.usage.and_then(ClaudeUsage::into_usage),
+                            *emitted_any_delta,
+                            *emitted_non_ws,
+                        )
+                    }
+                    _ => Ok(LineAction::Continue),
+                }
+            }
+            Self::CursorAgent { buf } => {
+                if !buf.is_empty() {
+                    buf.push('\n');
+                }
+                buf.push_str(line);
+                let Ok(parsed) = serde_json::from_str::<CliResult>(buf.trim()) else {
+                    return Ok(LineAction::Continue);
+                };
+                if parsed.is_error.is_none() && parsed.result.is_none() {
+                    return Ok(LineAction::Continue);
+                }
+                let result = parsed.result.unwrap_or_default();
+                if parsed.is_error.unwrap_or(false) {
+                    bail!("cursor-agent CLI reported an error: {result}");
+                }
+                if result.trim().is_empty() {
+                    bail!("cursor-agent CLI returned no text output");
+                }
+                Ok(LineAction::Finish {
+                    delta: result,
+                    usage: None,
+                })
+            }
+            Self::OpenCode {
+                saw_event,
+                emitted_any,
+                parts,
+            } => {
+                let Ok(event) = serde_json::from_str::<OpenCodeEvent>(line.trim()) else {
+                    // opencode also writes ANSI/banner noise to stdout. A real failure still arrives as an `error` event.
+                    return Ok(LineAction::Continue);
+                };
+                *saw_event = true;
+                match event.r#type.as_str() {
+                    "error" => {
+                        let e = event.error.unwrap_or(OpenCodeError {
+                            name: String::new(),
+                            data: OpenCodeErrorData::default(),
+                        });
+                        let detail = if e.data.message.is_empty() {
+                            e.name
+                        } else {
+                            e.data.message
+                        };
+                        bail!("opencode CLI reported an error: {}", detail.trim());
+                    }
+                    "text" => {
+                        let Some(part) = event.part else {
+                            return Ok(LineAction::Continue);
+                        };
+                        // Text parts are keyed by `part.id`, so growing snapshots stream only the newly appended suffix.
+                        let delta = match parts.get(&part.id) {
+                            Some(prev) => part
+                                .text
+                                .strip_prefix(prev.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            None => part.text.clone(),
+                        };
+                        parts.insert(part.id, part.text);
+                        if delta.is_empty() {
+                            Ok(LineAction::Continue)
+                        } else {
+                            *emitted_any = true;
+                            Ok(LineAction::Delta(delta))
+                        }
+                    }
+                    _ => Ok(LineAction::Continue),
+                }
+            }
+            Self::Codex {
+                last_message,
+                last_error,
+            } => {
+                let Ok(event) = serde_json::from_str::<CodexEvent>(line.trim()) else {
+                    return Ok(LineAction::Continue);
+                };
+                match event.r#type.as_str() {
+                    "turn.failed" => {
+                        let raw = event.error.map(|e| e.message).unwrap_or_default();
+                        bail!("codex CLI reported an error: {}", codex_error_detail(&raw));
+                    }
+                    "error" => {
+                        *last_error = event.message;
+                        Ok(LineAction::Continue)
+                    }
+                    "item.completed" => {
+                        if let Some(item) = event.item.filter(|i| i.r#type == "agent_message") {
+                            *last_message = Some(item.text);
+                        }
+                        Ok(LineAction::Continue)
+                    }
+                    // The model may send a progress note before its answer, so only `turn.completed` commits the last `agent_message`.
+                    "turn.completed" => match last_message.take() {
+                        Some(text) if !text.trim().is_empty() => Ok(LineAction::Finish {
+                            delta: text,
+                            usage: event.usage.and_then(CodexUsage::into_usage),
+                        }),
+                        _ => bail!("codex CLI returned no text output"),
+                    },
+                    _ => Ok(LineAction::Continue),
+                }
+            }
+            Self::Copilot { last_message } => {
+                let Ok(event) = serde_json::from_str::<CopilotEvent>(line.trim()) else {
+                    return Ok(LineAction::Continue);
+                };
+                match event.r#type.as_str() {
+                    "assistant.message" => {
+                        if let Some(msg) = event.data.filter(|m| m.phase != "commentary") {
+                            *last_message = Some(msg.content);
+                        }
+                        Ok(LineAction::Continue)
+                    }
+                    // Progress notes arrive in the `commentary` phase; only a `result` with exit code 0 commits the answer.
+                    "result" if event.exit_code == Some(0) => match last_message.take() {
+                        Some(text) if !text.trim().is_empty() => Ok(LineAction::Finish {
+                            delta: text,
+                            usage: None,
+                        }),
+                        _ => bail!("copilot CLI returned no text output"),
+                    },
+                    _ => Ok(LineAction::Continue),
+                }
+            }
+            Self::Agy {
+                emitted_any_delta,
+                emitted_non_ws,
+                failed_status,
+            } => {
+                let Ok(parsed) = serde_json::from_str::<AgyLine>(line.trim()) else {
+                    return Ok(LineAction::Continue);
+                };
+                match parsed.event.as_str() {
+                    "step_update" => {
+                        if let Some(update) = parsed.step_update {
+                            if update.step_type == "agent_response" && !update.text_delta.is_empty()
+                            {
+                                *emitted_any_delta = true;
+                                *emitted_non_ws |= !update.text_delta.trim().is_empty();
+                                return Ok(LineAction::Delta(update.text_delta));
+                            }
+                        }
+                        Ok(LineAction::Continue)
+                    }
+                    "result" => {
+                        let Some(res) = parsed.result else {
+                            return Ok(LineAction::Continue);
+                        };
+                        finish_agy_result(res, *emitted_any_delta, *emitted_non_ws, failed_status)
+                    }
+                    // Single-object `--output-format json` fallback when no `"event"` discriminator is present.
+                    "" if parsed.status.is_some() => finish_agy_result(
+                        AgyResult {
+                            status: parsed.status.unwrap_or_default(),
+                            response: parsed.response,
+                            error: parsed.error,
+                            usage: parsed.usage,
+                        },
+                        *emitted_any_delta,
+                        *emitted_non_ws,
+                        failed_status,
+                    ),
+                    _ => Ok(LineAction::Continue),
+                }
+            }
+        }
+    }
+
+    /// Called only when stdout reaches EOF without a terminal [`LineAction::Finish`].
+    fn finish_eof(
+        &mut self,
+        stderr: &[u8],
+        status: std::process::ExitStatus,
+    ) -> Result<Option<(String, Option<Usage>)>> {
+        match self {
+            Self::Claude { .. } => {
+                let stderr = String::from_utf8_lossy(stderr);
+                bail!("claude CLI exited with {status}: {}", stderr.trim());
+            }
+            Self::CursorAgent { .. } => {
+                let stderr = String::from_utf8_lossy(stderr);
+                bail!("cursor-agent CLI exited with {status}: {}", stderr.trim());
+            }
+            Self::OpenCode {
+                saw_event,
+                emitted_any,
+                ..
+            } => {
+                if !*saw_event {
+                    let stderr = String::from_utf8_lossy(stderr);
+                    bail!("opencode CLI exited with {status}: {}", stderr.trim());
+                }
+                if !*emitted_any {
+                    bail!("opencode CLI returned no text output");
+                }
+                Ok(None)
+            }
+            Self::Codex { last_error, .. } => {
+                if let Some(raw) = last_error.take() {
+                    bail!("codex CLI reported an error: {}", codex_error_detail(&raw));
+                }
+                let stderr = String::from_utf8_lossy(stderr);
+                bail!("codex CLI exited with {status}: {}", stderr.trim());
+            }
+            Self::Copilot { .. } => {
+                let stderr = String::from_utf8_lossy(stderr);
+                let detail = stderr.trim();
+                if let Some(message) = detail.strip_prefix("Error: ") {
+                    bail!("copilot CLI reported an error: {message}");
+                }
+                if detail.is_empty() {
+                    bail!("copilot CLI exited with {status} and printed no error");
+                }
+                bail!("copilot CLI exited with {status}: {detail}")
+            }
+            Self::Agy { failed_status, .. } => {
+                let stderr = String::from_utf8_lossy(stderr);
+                let detail = stderr.trim();
+                if let Some(agy_status) = failed_status.take() {
+                    if !detail.is_empty() {
+                        bail!("agy CLI reported an error: {detail}");
+                    }
+                    if !agy_status.trim().is_empty() {
+                        bail!("agy CLI ended with status {agy_status} ({status})");
+                    }
+                    bail!("agy CLI exited with {status} and printed no error");
+                }
+                bail!("agy CLI exited with {status}: {detail}")
+            }
+        }
+    }
+}
+
+fn finish_claude_result(
+    is_error: bool,
+    result: String,
+    usage: Option<Usage>,
+    emitted_any_delta: bool,
+    emitted_non_ws: bool,
+) -> Result<LineAction> {
+    if is_error {
+        bail!("claude CLI reported an error: {result}");
+    }
+    if emitted_any_delta {
+        if !emitted_non_ws && result.trim().is_empty() {
+            bail!("claude CLI returned no text output");
+        }
+        return Ok(LineAction::Finish {
+            delta: String::new(),
+            usage,
+        });
+    }
+    if result.trim().is_empty() {
+        bail!("claude CLI returned no text output");
+    }
+    Ok(LineAction::Finish {
+        delta: result,
+        usage,
+    })
+}
+
+/// Turn a finished process's stdout, stderr and exit status into the completion text or an error.
+/// Pure so the stdout-before-exit-status rule is testable without a subprocess.
+#[cfg(test)]
+fn interpret_output(
+    program: CliProgram,
     stdout: &[u8],
     stderr: &[u8],
     status: std::process::ExitStatus,
 ) -> Result<String> {
     let stdout = String::from_utf8_lossy(stdout);
-    let mut last_message: Option<String> = None;
-
+    let mut parser = LineParser::new(program);
+    let mut out = String::new();
     for line in stdout.lines() {
-        let Ok(event) = serde_json::from_str::<CopilotEvent>(line.trim()) else {
-            continue;
-        };
-        match event.r#type.as_str() {
-            "assistant.message" => {
-                if let Some(msg) = event.data.filter(|m| m.phase != "commentary") {
-                    last_message = Some(msg.content);
-                }
+        match parser.feed_line(line)? {
+            LineAction::Continue => {}
+            LineAction::Delta(delta) => out.push_str(&delta),
+            LineAction::Finish { delta, .. } => {
+                out.push_str(&delta);
+                return Ok(out);
             }
-            "result" if event.exit_code == Some(0) => {
-                return match last_message {
-                    Some(text) if !text.trim().is_empty() => Ok(text),
-                    _ => bail!("copilot CLI returned no text output"),
-                };
-            }
-            _ => {}
         }
     }
+    if let Some((delta, _)) = parser.finish_eof(stderr, status)? {
+        out.push_str(&delta);
+    }
+    Ok(out)
+}
 
-    let stderr = String::from_utf8_lossy(stderr);
-    let detail = stderr.trim();
-    if let Some(message) = detail.strip_prefix("Error: ") {
-        bail!("copilot CLI reported an error: {message}");
+/// One line of `agy -p --output-format stream-json`
+/// (or a single-object `--output-format json` payload without `"event"`).
+#[derive(Deserialize)]
+struct AgyLine {
+    #[serde(default)]
+    event: String,
+    #[serde(default)]
+    step_update: Option<AgyStepUpdate>,
+    #[serde(default)]
+    result: Option<AgyResult>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    response: String,
+    #[serde(default)]
+    error: String,
+    #[serde(default)]
+    usage: Option<AgyUsage>,
+}
+
+#[derive(Deserialize)]
+struct AgyStepUpdate {
+    #[serde(default)]
+    step_type: String,
+    #[serde(default)]
+    text_delta: String,
+}
+
+#[derive(Deserialize)]
+struct AgyResult {
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    response: String,
+    #[serde(default)]
+    error: String,
+    #[serde(default)]
+    usage: Option<AgyUsage>,
+}
+
+#[derive(Deserialize)]
+struct AgyUsage {
+    #[serde(default)]
+    input_tokens: i64,
+    #[serde(default)]
+    output_tokens: i64,
+}
+
+impl AgyUsage {
+    fn into_usage(self) -> Option<Usage> {
+        (self.input_tokens > 0 || self.output_tokens > 0).then_some(Usage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+        })
     }
-    if detail.is_empty() {
-        bail!("copilot CLI exited with {status} and printed no error");
+}
+
+fn finish_agy_result(
+    res: AgyResult,
+    emitted_any_delta: bool,
+    emitted_non_ws: bool,
+    failed_status: &mut Option<String>,
+) -> Result<LineAction> {
+    if res.status != "SUCCESS" {
+        let error = res.error.trim();
+        if !error.is_empty() {
+            bail!("agy CLI reported an error: {error}");
+        }
+        // Defer to `finish_eof` so stderr or the terminal status names the failure.
+        *failed_status = Some(res.status);
+        return Ok(LineAction::Continue);
     }
-    bail!("copilot CLI exited with {status}: {detail}")
+    let usage = res.usage.and_then(AgyUsage::into_usage);
+    if emitted_any_delta {
+        if !emitted_non_ws && res.response.trim().is_empty() {
+            bail!("agy CLI returned no text output");
+        }
+        return Ok(LineAction::Finish {
+            delta: String::new(),
+            usage,
+        });
+    }
+    if res.response.trim().is_empty() {
+        bail!("agy CLI returned no text output");
+    }
+    Ok(LineAction::Finish {
+        delta: res.response,
+        usage,
+    })
+}
+
+/// Write [`AGY_AGENT_FILE`] where `agy --agent` looks for a project agent.
+fn write_agy_agent(scratch: &std::path::Path) -> Result<()> {
+    let dir = scratch.join(".agents").join("agents");
+    std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    let file = dir.join(format!("{AGY_AGENT_NAME}.md"));
+    std::fs::write(&file, AGY_AGENT_FILE)
+        .with_context(|| format!("failed to write {}", file.display()))
 }
 
 fn codex_error_detail(raw: &str) -> String {
@@ -1191,7 +1836,19 @@ mod tests {
         assert!(args.contains(&"--restricted".to_string()));
         assert!(args.contains(&"--strict-mcp-config".to_string()));
         assert!(args.contains(&"--disable-slash-commands".to_string()));
+        assert!(args.contains(&"--no-session-persistence".to_string()));
+        assert!(args.contains(&"--verbose".to_string()));
+        assert!(args.contains(&"--include-partial-messages".to_string()));
+        let fmt = args.iter().position(|a| a == "--output-format").unwrap();
+        assert_eq!(args[fmt + 1], "stream-json");
+        let tools = args.iter().position(|a| a == "--tools").unwrap();
+        assert_eq!(args[tools + 1], "");
+        let sys = args.iter().position(|a| a == "--system-prompt").unwrap();
+        assert_eq!(args[sys + 1], CLAUDE_SYSTEM_PROMPT);
         assert!(!args.contains(&"--model".to_string()));
+        assert!(!args
+            .iter()
+            .any(|a| a == "--dangerously-skip-permissions" || a == "--bare"));
 
         let cursor = CliClient {
             binary: PathBuf::from("cursor-agent"),
@@ -1266,6 +1923,7 @@ mod tests {
             CliProgram::CursorAgent,
             CliProgram::Codex,
             CliProgram::Copilot,
+            CliProgram::Agy,
         ] {
             let c = CliClient {
                 binary: PathBuf::from(program.binary_name()),
@@ -1274,6 +1932,183 @@ mod tests {
             };
             assert!(c.env().is_empty(), "{program:?} should need no env");
         }
+    }
+
+    /// Verbatim head of a live agy 1.6.0 `agy models` stdout. Its "Fetching available models..." line goes to stderr.
+    #[test]
+    fn parse_model_list_takes_tab_separated_agy_ids() {
+        let stdout = "gemini-4-neon-high\tGemini 4 Neon - High\n\
+                      gemini-4-neon-low\tGemini 4 Neon (Low)\n\
+                      claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)\n";
+        assert_eq!(
+            parse_model_list(stdout),
+            vec![
+                "gemini-4-neon-high",
+                "gemini-4-neon-low",
+                "claude-sonnet-5-5-low"
+            ]
+        );
+        assert_eq!(CliProgram::Agy.list_models_args(), Some(&["models"][..]));
+    }
+
+    #[test]
+    fn build_args_locks_agy_down() {
+        let agy = CliClient {
+            binary: PathBuf::from("agy"),
+            program: CliProgram::Agy,
+            model: None,
+        };
+        let args = agy.build_args("[user]\nhi");
+        assert_eq!(args[..2], ["-p", "[user]\nhi"]);
+        for pair in [
+            ["--output-format", "stream-json"],
+            ["--agent", AGY_AGENT_NAME],
+            ["--settings", AGY_SETTINGS],
+        ] {
+            assert!(args.windows(2).any(|w| w == pair), "missing {pair:?}");
+        }
+        for flag in ["--sandbox", "--disable-slash-commands", "--no-server"] {
+            assert!(args.contains(&flag.to_string()), "missing {flag}");
+        }
+        assert!(!args.iter().any(|a| {
+            a == "--dangerously-skip-permissions" || a == "--mode" || a == "--effort"
+        }));
+        let settings: serde_json::Value = serde_json::from_str(AGY_SETTINGS).unwrap();
+        assert_eq!(settings["toolPermission"], "strict");
+        let deny = settings["permissions"]["deny"].as_array().unwrap();
+        assert!(deny.iter().any(|v| v == "download_url(*)"));
+
+        let agy = CliClient {
+            model: Some("gemini-4-hydrogen-low".to_string()),
+            ..agy
+        };
+        let args = agy.build_args("[user]\nhi");
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--model", "gemini-4-hydrogen-low"]));
+        assert!(!args.contains(&"--effort".to_string()));
+    }
+
+    #[test]
+    fn write_agy_agent_names_the_agent_agy_is_told_to_run() {
+        let scratch = std::env::temp_dir().join(format!("yogurt-agy-agent-test-{}", uuid_v4_ish()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        write_agy_agent(&scratch).unwrap();
+        let file = scratch
+            .join(".agents/agents")
+            .join(format!("{AGY_AGENT_NAME}.md"));
+        let body = std::fs::read_to_string(&file).unwrap();
+        std::fs::remove_dir_all(&scratch).unwrap();
+        assert!(body.contains(&format!("\nname: {AGY_AGENT_NAME}\n")));
+        assert!(body.contains("\nexcludeDefaultComponents: true\n"));
+        assert!(body.contains("\ntools: []\n"));
+    }
+
+    /// Verbatim from a live agy 1.6.0 `--output-format stream-json` run.
+    #[test]
+    fn agy_stream_json_emits_live_text_deltas_and_skips_duplicate_result_text() {
+        let mut parser = LineParser::new(CliProgram::Agy);
+        let lines = [
+            r#"{"event":"init","conversation_id":"f8ba","init":{"model":"gemini-4-hydrogen-low","agent":"yogurt-text-only","permission_mode":"strict"}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"user_input"}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hello"}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":" world\n"}}"#,
+            r#"{"event":"result","result":{"conversation_id":"f8ba","status":"SUCCESS","response":"Hello world\n","duration_seconds":3.4,"num_turns":1,"usage":{"input_tokens":426,"output_tokens":49,"thinking_tokens":28,"cache_read_tokens":0,"total_tokens":475}}}"#,
+        ];
+        let actions: Vec<LineAction> = lines.iter().map(|l| parser.feed_line(l).unwrap()).collect();
+        assert_eq!(
+            actions,
+            vec![
+                LineAction::Continue,
+                LineAction::Continue,
+                LineAction::Delta("Hello".to_string()),
+                LineAction::Delta(" world\n".to_string()),
+                LineAction::Finish {
+                    delta: String::new(),
+                    usage: Some(Usage {
+                        input_tokens: 426,
+                        output_tokens: 49,
+                    }),
+                },
+            ]
+        );
+    }
+
+    /// Verbatim single-object fallback shape from a live agy 1.6.0 run.
+    #[test]
+    fn interpret_agy_json_returns_the_response() {
+        let stdout = r#"{"conversation_id":"7a22","status":"SUCCESS","response":"pong\n","duration_seconds":4.4,"num_turns":1}"#;
+        let text =
+            interpret_output(CliProgram::Agy, stdout.as_bytes(), b"", exit_status(0)).unwrap();
+        assert_eq!(text, "pong\n");
+    }
+
+    /// Trimmed from a live agy 1.6.0 `--output-format stream-json` run with an unknown `--agent`: exit 1, the reason in `result.error`.
+    #[test]
+    fn interpret_agy_json_surfaces_the_error_even_on_nonzero_exit() {
+        let stdout = r#"{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"unknown agent \"x\" (available: y)","finished_reason":"error"}}"#;
+        let err = interpret_output(
+            CliProgram::Agy,
+            stdout.as_bytes(),
+            b"error: unknown agent",
+            exit_status(256),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            r#"agy CLI reported an error: unknown agent "x" (available: y)"#
+        );
+    }
+
+    #[test]
+    fn interpret_agy_json_rejects_an_empty_response_and_falls_back_to_stderr_or_status() {
+        let stdout = r#"{"event":"result","result":{"status":"SUCCESS","response":"  "}}"#;
+        let err =
+            interpret_output(CliProgram::Agy, stdout.as_bytes(), b"", exit_status(0)).unwrap_err();
+        assert_eq!(err.to_string(), "agy CLI returned no text output");
+
+        // An error status with an empty `error` still names stderr when present.
+        let stdout =
+            r#"{"event":"result","result":{"status":"CANCELED","response":"","error":""}}"#;
+        let err = interpret_output(
+            CliProgram::Agy,
+            stdout.as_bytes(),
+            b"turn timed out",
+            exit_status(256),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "agy CLI reported an error: turn timed out");
+
+        // When stderr is also empty, fall back to the non-SUCCESS status instead of a blank reason.
+        let err = interpret_output(CliProgram::Agy, stdout.as_bytes(), b"", exit_status(256))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("CANCELED"),
+            "expected status in error: {err}"
+        );
+
+        let err = interpret_output(
+            CliProgram::Agy,
+            b"",
+            b"Error: --settings: bad",
+            exit_status(512),
+        )
+        .unwrap_err();
+        assert!(err.to_string().ends_with("Error: --settings: bad"), "{err}");
+    }
+
+    #[test]
+    fn agy_stream_json_rejects_eof_without_result_even_after_partial_deltas() {
+        let mut parser = LineParser::new(CliProgram::Agy);
+        assert_eq!(
+            parser
+                .feed_line(r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"partial"}}"#)
+                .unwrap(),
+            LineAction::Delta("partial".to_string())
+        );
+        let err = parser.finish_eof(b"killed", exit_status(9)).unwrap_err();
+        assert!(err.to_string().contains("agy CLI exited with"), "{err}");
+        assert!(err.to_string().contains("killed"), "{err}");
     }
 
     /// Verbatim shape of a live `opencode models` run: bare `<provider>/<model>` lines with no label.
@@ -1382,13 +2217,13 @@ mod tests {
     #[test]
     fn cli_result_parses_success_and_error_shapes() {
         let ok: CliResult = serde_json::from_str(r#"{"is_error":false,"result":"hi"}"#).unwrap();
-        assert!(!ok.is_error);
-        assert_eq!(ok.result, "hi");
+        assert_eq!(ok.is_error, Some(false));
+        assert_eq!(ok.result.as_deref(), Some("hi"));
 
         let err: CliResult =
             serde_json::from_str(r#"{"is_error":true,"result":"not logged in"}"#).unwrap();
-        assert!(err.is_error);
-        assert_eq!(err.result, "not logged in");
+        assert_eq!(err.is_error, Some(true));
+        assert_eq!(err.result.as_deref(), Some("not logged in"));
     }
 
     /// `CliClient::stream` finishes generating before it yields, so a model that thinks for ~90 s must come back as a slow success, not a 60 s timeout.
@@ -1531,5 +2366,360 @@ mod tests {
                 Ok(_) => panic!("expected an error when cursor-agent isn't on PATH"),
             }
         }
+    }
+
+    #[test]
+    fn claude_stream_json_emits_live_text_deltas_and_skips_duplicate_result_text() {
+        let mut parser = LineParser::new(CliProgram::Claude);
+        let lines = [
+            r#"{"type":"system","subtype":"init","tools":[]}"#,
+            r#"{"type":"stream_event","event":{"type":"message_start"}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hidden"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":" world"}}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Hello world"}]}}"#,
+            r#"{"type":"result","is_error":false,"result":"Hello world","usage":{"input_tokens":2,"cache_creation_input_tokens":500,"cache_read_input_tokens":100,"output_tokens":12}}"#,
+        ];
+        let actions: Vec<LineAction> = lines.iter().map(|l| parser.feed_line(l).unwrap()).collect();
+        assert_eq!(
+            actions,
+            vec![
+                LineAction::Continue,
+                LineAction::Continue,
+                LineAction::Continue,
+                LineAction::Delta("Hello".to_string()),
+                LineAction::Delta(" world".to_string()),
+                LineAction::Continue,
+                LineAction::Finish {
+                    delta: String::new(),
+                    usage: Some(Usage {
+                        input_tokens: 602,
+                        output_tokens: 12,
+                    }),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn claude_stream_json_falls_back_to_result_text_when_no_deltas_streamed() {
+        let mut parser = LineParser::new(CliProgram::Claude);
+        assert_eq!(
+            parser
+                .feed_line(r#"{"type":"system","subtype":"init"}"#)
+                .unwrap(),
+            LineAction::Continue
+        );
+        assert_eq!(
+            parser
+                .feed_line(r#"{"type":"result","is_error":false,"result":"PONG","usage":{"input_tokens":10,"output_tokens":1}}"#)
+                .unwrap(),
+            LineAction::Finish {
+                delta: "PONG".to_string(),
+                usage: Some(Usage {
+                    input_tokens: 10,
+                    output_tokens: 1,
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn claude_stream_json_surfaces_error_result_verbatim() {
+        let mut parser = LineParser::new(CliProgram::Claude);
+        assert_eq!(
+            parser
+                .feed_line(r#"{"type":"system","subtype":"init"}"#)
+                .unwrap(),
+            LineAction::Continue
+        );
+        assert_eq!(
+            parser
+                .feed_line(
+                    r#"{"type":"assistant","message":{"content":[{"type":"text","text":"bad"}]}}"#
+                )
+                .unwrap(),
+            LineAction::Continue
+        );
+        let err = parser
+            .feed_line(r#"{"type":"result","is_error":true,"result":"There's an issue with the selected model"}"#)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "claude CLI reported an error: There's an issue with the selected model"
+        );
+    }
+
+    #[test]
+    fn claude_stream_json_rejects_eof_without_result_even_after_partial_deltas() {
+        let mut parser = LineParser::new(CliProgram::Claude);
+        assert_eq!(
+            parser
+                .feed_line(r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"partial"}}}"#)
+                .unwrap(),
+            LineAction::Delta("partial".to_string())
+        );
+        let err = parser.finish_eof(b"killed", exit_status(9)).unwrap_err();
+        assert!(err.to_string().contains("claude CLI exited with"), "{err}");
+        assert!(err.to_string().contains("killed"), "{err}");
+    }
+
+    #[test]
+    fn claude_stream_json_rejects_whitespace_only_deltas_and_result() {
+        let mut parser = LineParser::new(CliProgram::Claude);
+        assert_eq!(
+            parser
+                .feed_line(r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"   "}}}"#)
+                .unwrap(),
+            LineAction::Delta("   ".to_string())
+        );
+        let err = parser
+            .feed_line(r#"{"type":"result","is_error":false,"result":"   "}"#)
+            .unwrap_err();
+        assert_eq!(err.to_string(), "claude CLI returned no text output");
+    }
+
+    #[test]
+    fn opencode_stream_emits_only_newly_appended_snapshot_suffixes() {
+        let mut parser = LineParser::new(CliProgram::OpenCode);
+        assert_eq!(
+            parser
+                .feed_line(r#"{"type":"text","part":{"id":"prt_1","text":"Hel"}}"#)
+                .unwrap(),
+            LineAction::Delta("Hel".to_string())
+        );
+        assert_eq!(
+            parser
+                .feed_line(r#"{"type":"text","part":{"id":"prt_1","text":"Hello"}}"#)
+                .unwrap(),
+            LineAction::Delta("lo".to_string())
+        );
+        assert_eq!(
+            parser
+                .feed_line(r#"{"type":"text","part":{"id":"prt_1","text":"Hello"}}"#)
+                .unwrap(),
+            LineAction::Continue
+        );
+        assert_eq!(
+            parser
+                .feed_line(r#"{"type":"reasoning","part":{"id":"prt_r","text":"thinking"}}"#)
+                .unwrap(),
+            LineAction::Continue
+        );
+        assert_eq!(
+            parser
+                .feed_line(r#"{"type":"text","part":{"id":"prt_2","text":" world"}}"#)
+                .unwrap(),
+            LineAction::Delta(" world".to_string())
+        );
+        assert_eq!(parser.finish_eof(b"", exit_status(0)).unwrap(), None);
+    }
+
+    #[test]
+    fn codex_turn_completed_reports_usage() {
+        let mut parser = LineParser::new(CliProgram::Codex);
+        assert_eq!(
+            parser
+                .feed_line(
+                    r#"{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"391"}}"#
+                )
+                .unwrap(),
+            LineAction::Continue
+        );
+        assert_eq!(
+            parser
+                .feed_line(
+                    r#"{"type":"turn.completed","usage":{"input_tokens":22947,"output_tokens":104}}"#
+                )
+                .unwrap(),
+            LineAction::Finish {
+                delta: "391".to_string(),
+                usage: Some(Usage {
+                    input_tokens: 22947,
+                    output_tokens: 104,
+                }),
+            }
+        );
+    }
+
+    fn write_mock_script(body: &str) -> (ScratchDir, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = ScratchDir::create().unwrap();
+        let script = dir.path().join("mock-cli.sh");
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        (dir, script)
+    }
+
+    #[tokio::test]
+    async fn stream_yields_claude_deltas_before_process_exits_and_skips_teardown_wait() {
+        let dir = ScratchDir::create().unwrap();
+        let gate = dir.path().join("release-second");
+        let script_body = format!(
+            r#"
+printf '%s\n' '{{"type":"system","subtype":"init"}}'
+printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"First"}}}}}}'
+while [ ! -f "{gate}" ]; do sleep 0.02; done
+printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":" second"}}}}}}'
+printf '%s\n' '{{"type":"result","is_error":false,"result":"First second","usage":{{"input_tokens":10,"cache_read_input_tokens":5,"output_tokens":2}}}}'
+sleep 30
+"#,
+            gate = gate.display()
+        );
+        let (_script_dir, script) = write_mock_script(&script_body);
+        let client = CliClient {
+            binary: script,
+            program: CliProgram::Claude,
+            model: None,
+        };
+        let req = ChatRequest {
+            messages: vec![ChatMessage::user("hi")],
+            stream: true,
+        };
+        let mut stream = client.stream(req).await.unwrap();
+
+        // The script blocks on `gate` after printing "First", so receiving it proves real-time streaming.
+        let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("first delta must arrive while the child is still running")
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.delta, "First");
+        assert!(!first.done);
+
+        std::fs::write(&gate, b"go").unwrap();
+
+        let second = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("second delta timed out")
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.delta, " second");
+        assert!(!second.done);
+
+        // The script sleeps 30 s after printing `result`, so finishing here proves teardown wait is skipped.
+        let terminal = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("stream waited for subprocess teardown instead of finishing on result")
+            .unwrap()
+            .unwrap();
+        assert!(terminal.delta.is_empty());
+        assert!(terminal.done);
+        assert_eq!(
+            terminal.usage,
+            Some(Usage {
+                input_tokens: 15,
+                output_tokens: 2,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_a_stream_early_kills_the_child_and_removes_scratch_dir() {
+        let (_dir, script) = write_mock_script(
+            r#"
+cwd="$(pwd)"
+printf '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"%s"}}}\n' "$cwd"
+sleep 30
+"#,
+        );
+        let client = CliClient {
+            binary: script,
+            program: CliProgram::Claude,
+            model: None,
+        };
+        let req = ChatRequest {
+            messages: vec![ChatMessage::user("hi")],
+            stream: true,
+        };
+        let mut stream = client.stream(req).await.unwrap();
+        let first = stream.next().await.unwrap().unwrap();
+        let scratch_dir = PathBuf::from(&first.delta);
+        assert!(
+            scratch_dir.is_dir(),
+            "scratch dir should exist while streaming"
+        );
+
+        drop(stream);
+        assert!(
+            !scratch_dir.exists(),
+            "scratch dir {} must be removed on stream drop",
+            scratch_dir.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_collects_streamed_claude_output_and_usage() {
+        let (_dir, script) = write_mock_script(
+            r#"
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello"}}}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":" world"}}}'
+printf '%s\n' '{"type":"result","is_error":false,"result":"Hello world","usage":{"input_tokens":12,"cache_creation_input_tokens":3,"output_tokens":2}}'
+sleep 30
+"#,
+        );
+        let client = CliClient {
+            binary: script,
+            program: CliProgram::Claude,
+            model: Some("sonnet".to_string()),
+        };
+        let req = ChatRequest {
+            messages: vec![ChatMessage::user("hi")],
+            stream: false,
+        };
+        let resp = tokio::time::timeout(Duration::from_secs(5), client.complete(req))
+            .await
+            .expect("complete waited for subprocess teardown instead of finishing on result")
+            .unwrap();
+        assert_eq!(resp.content, "Hello world");
+        assert_eq!(resp.model, "cli:claude:sonnet");
+        assert_eq!(
+            resp.usage,
+            Some(Usage {
+                input_tokens: 15,
+                output_tokens: 2,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_writes_agy_agent_and_collects_streamed_output_and_usage() {
+        let (_dir, script) = write_mock_script(
+            r#"
+if [ ! -f ".agents/agents/yogurt-text-only.md" ]; then
+  printf '%s\n' '{"event":"result","result":{"status":"ERROR","response":"","error":"missing agent file"}}'
+  exit 1
+fi
+printf '%s\n' '{"event":"init","conversation_id":"c1","init":{"agent":"yogurt-text-only","permission_mode":"strict"}}'
+printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hello"}}'
+printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":" agy"}}'
+printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"Hello agy","usage":{"input_tokens":420,"output_tokens":12}}}'
+sleep 30
+"#,
+        );
+        let client = CliClient {
+            binary: script,
+            program: CliProgram::Agy,
+            model: Some("gemini-4-hydrogen-low".to_string()),
+        };
+        let req = ChatRequest {
+            messages: vec![ChatMessage::user("hi")],
+            stream: false,
+        };
+        let resp = tokio::time::timeout(Duration::from_secs(5), client.complete(req))
+            .await
+            .expect("complete waited for subprocess teardown instead of finishing on result")
+            .unwrap();
+        assert_eq!(resp.content, "Hello agy");
+        assert_eq!(resp.model, "cli:agy:gemini-4-hydrogen-low");
+        assert_eq!(
+            resp.usage,
+            Some(Usage {
+                input_tokens: 420,
+                output_tokens: 12,
+            })
+        );
     }
 }

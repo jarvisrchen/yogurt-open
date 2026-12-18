@@ -110,13 +110,19 @@ impl std::fmt::Debug for FrameChunker {
     }
 }
 
+fn inputs(host: &cpal::Host) -> Result<impl Iterator<Item = cpal::Device>> {
+    host.input_devices()
+        .map_err(|e| AudioError::Cpal(format!("input_devices(): {e}")))
+}
+
 pub fn list_input_devices() -> Result<Vec<DeviceInfo>> {
     let host = cpal::default_host();
+    let mut devices = inputs(&host)?.peekable();
+    if devices.peek().is_none() {
+        return Ok(Vec::new());
+    }
     let default_name = host.default_input_device().and_then(|d| d.name().ok());
     let mut out = Vec::new();
-    let devices = host
-        .input_devices()
-        .map_err(|e| AudioError::Cpal(format!("input_devices(): {e}")))?;
     for device in devices {
         let name = device.name().unwrap_or_else(|_| "<unknown>".to_string());
         let is_default = default_name.as_deref() == Some(name.as_str());
@@ -133,21 +139,57 @@ pub fn list_input_devices() -> Result<Vec<DeviceInfo>> {
     Ok(out)
 }
 
+// CoreAudio can return device ID 0 when no input exists. In that case even
+// asking cpal's default device for its format can fail with '!obj'.
+fn select_input<D>(
+    devices: impl Iterator<Item = D>,
+    requested: Option<&str>,
+    default: impl FnOnce() -> Option<D>,
+    name: impl Fn(&D) -> Option<String>,
+) -> Result<Option<D>> {
+    let mut devices = devices.peekable();
+    if devices.peek().is_none() {
+        return Ok(None);
+    }
+    let device = match requested.filter(|s| !s.is_empty()) {
+        Some(wanted) => devices
+            .find(|d| name(d).as_deref() == Some(wanted))
+            .ok_or_else(|| {
+                AudioError::MicUnavailable(format!("input device not found: {wanted}"))
+            })?,
+        None => {
+            default().ok_or_else(|| AudioError::MicUnavailable("no default input device".into()))?
+        }
+    };
+    Ok(Some(device))
+}
+
+pub(crate) fn require_mic<T>(mic: Option<T>) -> Result<T> {
+    mic.ok_or_else(|| AudioError::MicUnavailable("no microphone connected".into()))
+}
+
 /// Sends one [`Frame`] every 20 ms on `tx` while the returned [`MicCapture`] is alive.
 pub fn spawn_mic_capture(
     tx: broadcast::Sender<Frame>,
     requested_device: Option<&str>,
 ) -> Result<MicCapture> {
+    require_mic(spawn_mic_if_present(tx, requested_device)?)
+}
+
+/// Only a successful, empty input enumeration allows a system-only meeting.
+pub(crate) fn spawn_mic_if_present(
+    tx: broadcast::Sender<Frame>,
+    requested_device: Option<&str>,
+) -> Result<Option<MicCapture>> {
     let host = cpal::default_host();
-    let device = match requested_device {
-        Some(name) if !name.is_empty() => host
-            .input_devices()
-            .map_err(|e| AudioError::Cpal(format!("input_devices(): {e}")))?
-            .find(|d| d.name().map(|n| n == name).unwrap_or(false))
-            .ok_or_else(|| AudioError::MicUnavailable(format!("input device not found: {name}")))?,
-        _ => host
-            .default_input_device()
-            .ok_or_else(|| AudioError::MicUnavailable("no default input device".into()))?,
+    let Some(device) = select_input(
+        inputs(&host)?,
+        requested_device,
+        || host.default_input_device(),
+        |d| d.name().ok(),
+    )?
+    else {
+        return Ok(None);
     };
     let device_name = device.name().unwrap_or_else(|_| "<unknown>".to_string());
     let supported = device
@@ -238,12 +280,12 @@ pub fn spawn_mic_capture(
         }
     });
 
-    Ok(MicCapture {
+    Ok(Some(MicCapture {
         _stream: stream,
         drainer,
         device_name,
         muted,
-    })
+    }))
 }
 
 pub(crate) trait Sink {
@@ -314,6 +356,46 @@ fn push_mono_i16(sink: &mut impl Sink, data: &[i16], channels: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_inputs_skip_the_phantom_default_but_mic_only_capture_fails() {
+        for requested in [None, Some(""), Some("Headset")] {
+            let selected = select_input(
+                std::iter::empty::<&str>(),
+                requested,
+                || panic!("must not query the default without an input"),
+                |_| panic!("must not inspect a device"),
+            )
+            .unwrap();
+            assert!(selected.is_none());
+            assert!(matches!(
+                require_mic(selected),
+                Err(AudioError::MicUnavailable(msg)) if msg == "no microphone connected"
+            ));
+        }
+    }
+
+    #[test]
+    fn existing_inputs_require_a_valid_selection() {
+        let choose = |requested: Option<&str>, default| {
+            select_input(
+                ["USB", "Headset"].into_iter(),
+                requested,
+                || default,
+                |d| Some((*d).to_owned()),
+            )
+        };
+        assert_eq!(choose(None, Some("Headset")).unwrap(), Some("Headset"));
+        assert_eq!(choose(Some("USB"), None).unwrap(), Some("USB"));
+        assert!(matches!(
+            choose(None, None),
+            Err(AudioError::MicUnavailable(_))
+        ));
+        assert!(matches!(
+            choose(Some("Missing"), Some("USB")),
+            Err(AudioError::MicUnavailable(_))
+        ));
+    }
 
     #[test]
     fn chunker_emits_exactly_frame_samples_per_frame() {

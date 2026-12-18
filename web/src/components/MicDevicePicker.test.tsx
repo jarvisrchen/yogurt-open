@@ -128,6 +128,45 @@ describe("MicDevicePicker", () => {
     expect(select).toHaveValue("Built-in Microphone");
   });
 
+  it("explains an empty input list during a system-only meeting", async () => {
+    active.get.mockReturnValue({ id: "meeting-1", mic_device: null });
+    vi.mocked(audioApi.devices).mockResolvedValue([]);
+    renderPicker();
+    expect(await screen.findByText("No microphone connected")).toBeInTheDocument();
+    expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+  });
+
+  it("shows no microphone connected while active recording is still loading an empty input list", async () => {
+    active.get.mockReturnValue(null);
+    vi.mocked(audioApi.devices).mockResolvedValue([]);
+    renderPicker();
+    expect(await screen.findByText("No microphone connected")).toBeInTheDocument();
+    expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+  });
+
+  it("keeps an unplugged live mic visible as unavailable when the input list goes empty", async () => {
+    active.get.mockReturnValue({ id: "meeting-1", mic_device: "USB Mic" });
+    vi.mocked(audioApi.devices).mockResolvedValue([]);
+    renderPicker();
+    const select = await screen.findByRole("combobox", { name: /microphone/i });
+    await waitFor(() => expect(select).toHaveDisplayValue("USB Mic (unavailable)"));
+  });
+
+  it("waits for selection before showing a newly connected default mic as active", async () => {
+    active.get.mockReturnValue({ id: "meeting-1", mic_device: null });
+    vi.mocked(audioApi.switchMeetingDevice).mockResolvedValue({
+      status: "switched",
+      device: "Built-in Microphone",
+    });
+    renderPicker();
+    const select = await screen.findByRole("combobox", { name: /microphone/i });
+    await waitFor(() => expect(select).toHaveValue(""));
+    expect(audioApi.switchMeetingDevice).not.toHaveBeenCalled();
+    fireEvent.change(select, { target: { value: "Built-in Microphone" } });
+    await waitFor(() => expect(select).toHaveValue("Built-in Microphone"));
+    expect(audioApi.switchMeetingDevice).toHaveBeenCalledWith("meeting-1", "Built-in Microphone");
+  });
+
   it("calls switchMeetingDevice with (meetingId, deviceName) on selection", async () => {
     renderPicker();
     const select = await screen.findByRole("combobox", {

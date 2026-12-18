@@ -48,7 +48,7 @@ use tokio::sync::broadcast;
 /// late frames (correct STT semantics — wall-clock-bound, not retry-bound).
 pub const BROADCAST_CAPACITY: usize = 256;
 
-/// Live capture handle. Holds both producers as owned fields — dropping
+/// Live capture handle. Holds the system producer and an optional mic. Dropping
 /// `AudioStream` stops the cpal mic stream and the SCK system stream via
 /// RAII (D-26 — no explicit `.stop()` API, no leaked SCK handles, no
 /// orphan tasks).
@@ -72,7 +72,7 @@ pub const BROADCAST_CAPACITY: usize = 256;
 /// # }
 /// ```
 pub struct AudioStream {
-    _mic: MicCapture,
+    mic: Option<MicCapture>,
     _system: SystemCapture,
     /// Cleared on drop so the next `start_capture()` doesn't mistake a
     /// clean shutdown for an orphaned session (see `lock` module).
@@ -114,14 +114,14 @@ impl AudioStream {
     /// Hot-swap the mic producer in place, leaving `mic_tx`, system audio,
     /// and all existing broadcast subscribers untouched.
     ///
-    /// Spawns the replacement capture FIRST and only swaps `_mic` on
+    /// Spawns the replacement capture FIRST and only swaps `mic` on
     /// success — on error, the previous device keeps capturing and the
     /// error is returned to the caller, so a bad device id never
     /// interrupts a live recording.
     pub fn switch_mic_device(&mut self, device_name: Option<&str>) -> Result<String> {
         let new_mic = spawn_mic_capture(self.mic_tx.clone(), device_name)?;
         let resolved = new_mic.device_name.clone();
-        self._mic = new_mic;
+        self.mic = Some(new_mic);
         Ok(resolved)
     }
 
@@ -131,17 +131,20 @@ impl AudioStream {
     /// ponytail: resets to unmuted after `switch_mic_device` hot-swaps in a
     /// fresh `MicCapture` — muting and switching devices in the same beat
     /// is a rare, low-stakes combo, not worth threading the flag through.
-    pub fn set_mic_muted(&self, muted: bool) {
-        self._mic.set_muted(muted);
+    pub fn set_mic_muted(&self, muted: bool) -> Result<()> {
+        mic::require_mic(self.mic.as_ref())?.set_muted(muted);
+        Ok(())
     }
 
-    pub fn mic_device(&self) -> &str {
-        &self._mic.device_name
+    /// None while recording system audio only.
+    pub fn mic_device(&self) -> Option<&str> {
+        self.mic.as_ref().map(|mic| mic.device_name.as_str())
     }
 }
 
-/// Open both capture streams (mic + system audio) and return an
-/// [`AudioStream`] handle. Dropping the handle stops both streams.
+/// Open system audio and the microphone, if connected. Keep the mic channel
+/// open for a later [`AudioStream::switch_mic_device`] without sending silence.
+/// Dropping the handle stops capture.
 ///
 /// **Permission gate (D-25):** fast-fails with
 /// [`AudioError::PermissionDenied`] *before* opening the microphone if
@@ -180,14 +183,50 @@ pub fn start_capture(mic_device: Option<&str>) -> Result<AudioStream> {
     // it opened first so the cheap, safe mic open never runs when SCK
     // is going to fail anyway.
     let _system = spawn_system_capture(system_tx.clone())?;
-    let _mic = spawn_mic_capture(mic_tx.clone(), mic_device)?;
+    let mic = mic::spawn_mic_if_present(mic_tx.clone(), mic_device)?;
+    if mic.is_none() {
+        tracing::warn!("no microphone connected, recording system audio only");
+    }
 
     Ok(AudioStream {
-        _mic,
+        mic,
         _system,
         #[cfg(target_os = "macos")]
         _capture_lock,
         mic_tx,
         system_tx,
     })
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test]
+#[ignore = "Requires a Mac with no inputs, recording permissions and audio playing in another app"]
+async fn mac_without_inputs_captures_system_audio() {
+    assert!(list_input_devices().unwrap().is_empty());
+    let (tx, _) = broadcast::channel(1);
+    assert!(matches!(
+        spawn_mic_capture(tx, None),
+        Err(AudioError::MicUnavailable(msg)) if msg == "no microphone connected"
+    ));
+
+    let stream = start_capture(None).unwrap();
+    assert!(stream.mic_device().is_none());
+    assert!(stream.set_mic_muted(true).is_err());
+    let mut system = stream.subscribe_system();
+    let mut mic = stream.subscribe_mic();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let frame = system.recv().await.unwrap();
+            assert_eq!(frame.channel, Channel::System);
+            if frame.samples.iter().any(|&sample| sample != 0) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("no audible system audio within five seconds");
+    assert!(matches!(
+        mic.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    ));
 }

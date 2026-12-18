@@ -41,13 +41,13 @@ pub mod adapter {
 /// Built-in presets, in UI chip order: cloud majors, local runtimes, the aggregator, then local agent CLIs.
 ///
 /// Every `adapter: "http"` entry must speak the OpenAI `/chat/completions` shape, since `OpenAiCompatClient` is the only HTTP client `yogurt-llm` ships.
-/// For an `adapter: "cli"` entry `base_url` is empty and `default_model` holds the CLI program id `yogurt_llm::CliProgram::parse` expects ("claude" | "cursor-agent" | "opencode" | "codex" | "copilot").
+/// For an `adapter: "cli"` entry `base_url` is empty and `default_model` holds the CLI program id `yogurt_llm::CliProgram::parse` expects ("claude" | "cursor-agent" | "opencode" | "codex" | "copilot" | "agy").
 pub const PRESETS: &[Preset] = &[
     Preset {
         name: "Minimax",
         base_url: "https://api.minimax.io/v1",
         default_model: "MiniMax-M3",
-        models: &["MiniMax-M3", "MiniMax-M3.1-Flash"],
+        models: &["MiniMax-M3", "MiniMax-M3.1-Flash", "MiniMax-M4"],
         docs_url: "https://platform.MiniMax.io/docs/api-reference",
         adapter: adapter::HTTP,
         default_cli_model: "",

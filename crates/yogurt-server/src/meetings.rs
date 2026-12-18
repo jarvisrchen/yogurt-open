@@ -178,8 +178,8 @@ pub struct Meeting {
     /// change; read by the `GET /api/meetings/active` route so a reload or
     /// second tab reflects the true state without new WS plumbing.
     pub mic_muted: Mutex<bool>,
-    /// The input device the mic capture opened, updated by a hot-swap. Read by `GET /api/meetings/active`, so the picker shows it after a reload.
-    pub mic_device: Mutex<String>,
+    /// The live input name, or None for a system-only recording.
+    pub mic_device: Mutex<Option<String>>,
     /// Wall-clock ms of the last chunk on either channel whose peak cleared
     /// [`SILENCE_PEAK`]. Reset to now on every start and by keep-recording.
     pub last_audible_ms: Arc<AtomicU64>,
@@ -217,7 +217,7 @@ impl Meeting {
             persist: Mutex::new(None),
             stt_engine: Mutex::new(None),
             mic_muted: Mutex::new(false),
-            mic_device: Mutex::new(String::new()),
+            mic_device: Mutex::new(None),
             last_audible_ms: Arc::new(AtomicU64::new(now_ms())),
             paused_since_ms: Arc::new(AtomicU64::new(0)),
         }
@@ -398,7 +398,7 @@ impl Registry {
                 broadcast::Receiver<yogurt_audio::Frame>,
                 broadcast::Receiver<yogurt_audio::Frame>,
                 broadcast::Receiver<yogurt_audio::SystemStatus>,
-                String,
+                Option<String>,
             )>,
         >();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -443,7 +443,7 @@ impl Registry {
                 let Some(tx) = ready_tx_slot.take() else {
                     return;
                 };
-                let mic_name = stream.mic_device().to_string();
+                let mic_name = stream.mic_device().map(str::to_owned);
                 if tx
                     .send(Ok((mic_rx, sys_rx, sys_status_rx, mic_name)))
                     .is_err()
@@ -469,8 +469,7 @@ impl Registry {
                             reply.send(stream.switch_mic_device(opt).map_err(|e| e.to_string()));
                     }
                     AudioCommand::SetMicMuted { muted, reply } => {
-                        stream.set_mic_muted(muted);
-                        let _ = reply.send(Ok(()));
+                        let _ = reply.send(stream.set_mic_muted(muted).map_err(|e| e.to_string()));
                     }
                     AudioCommand::With(f) => f(&mut stream),
                 });
@@ -504,6 +503,10 @@ impl Registry {
             .await
             .context("audio capture thread exited before reporting readiness")?
             .context("audio capture failed to open")?;
+        let clocks = Arc::new(AudioClocks::default());
+        if mic_name.is_none() {
+            clocks.get(Channel::Mic).waiting_since = Some(std::time::Instant::now());
+        }
         *m.mic_device.lock().await = mic_name;
 
         let audio_tx = m.audio_tx.clone();
@@ -512,7 +515,6 @@ impl Registry {
         let last_audible = m.last_audible_ms.clone();
         last_audible.store(now_ms(), Ordering::Relaxed);
         let paused = m.paused_since_ms.clone();
-        let clocks = Arc::new(AudioClocks::default());
         // STT subscribes BEFORE the adapter task starts publishing, so no
         // mic chunks are dropped on the wire before Deepgram's WS is ready.
         let audio_rx_for_stt = m.audio_tx.subscribe();
@@ -772,7 +774,7 @@ impl Registry {
 
         match tokio::time::timeout(std::time::Duration::from_secs(5), reply_rx).await {
             Ok(Ok(Ok(name))) => {
-                *m.mic_device.lock().await = name.clone();
+                *m.mic_device.lock().await = Some(name.clone());
                 *m.mic_muted.lock().await = false;
                 Ok(name)
             }
@@ -1400,6 +1402,8 @@ fn admit_frame(samples: &mut [i16], paused: &AtomicU64, last_audible: &AtomicU64
 pub(crate) struct AudioClock {
     sent_ms: u64,
     held_ms: u64,
+    /// A mic first attached mid-meeting produces no frames before its selection.
+    waiting_since: Option<std::time::Instant>,
     /// `(sent_ms where a gap ends, capture ms skipped up to there)`, both ascending.
     gaps: Vec<(u64, u64)>,
 }
@@ -1411,6 +1415,10 @@ impl AudioClock {
 
     /// Notes a frame sent to STT and returns where it starts in STT time.
     fn sent(&mut self, len_ms: u64) -> u64 {
+        if let Some(start) = self.waiting_since.take() {
+            // A leading pause or dropped frames are already part of this gap.
+            self.held_ms = self.held_ms.max(start.elapsed().as_millis() as u64);
+        }
         if self.held_ms > 0 {
             let skipped = self.gaps.last().map_or(0, |g| g.1) + std::mem::take(&mut self.held_ms);
             self.gaps.push((self.sent_ms, skipped));
@@ -1815,6 +1823,52 @@ mod tests {
             .await
             .expect("pump should exit when both channels closed")
             .expect("pump task joined");
+    }
+
+    #[tokio::test]
+    async fn system_only_meeting_can_add_a_mic_without_restarting_the_timeline() {
+        let (mic_tx, mic_rx) = broadcast::channel(4);
+        let (sys_tx, sys_rx) = broadcast::channel(4);
+        let (audio_tx, mut audio_rx) = broadcast::channel(4);
+        let (events_tx, _) = broadcast::channel(4);
+        let clocks = Arc::new(AudioClocks::default());
+        let timeout = std::time::Duration::from_secs(2);
+        clocks.get(Channel::Mic).waiting_since = Some(std::time::Instant::now() - timeout);
+        let pump = tokio::spawn(pump_audio_adapter(
+            mic_rx,
+            sys_rx,
+            audio_tx,
+            events_tx,
+            Default::default(),
+            Default::default(),
+            clocks.clone(),
+        ));
+
+        // Keep the mic sender open and idle, just as AudioStream does.
+        let frame = |channel| yogurt_audio::Frame {
+            channel,
+            samples: vec![8000; 320],
+            monotonic_micros: 0,
+        };
+        sys_tx.send(frame(yogurt_audio::Channel::System)).unwrap();
+        let system = tokio::time::timeout(timeout, audio_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(system.channel, Channel::System);
+        assert_eq!(clocks.get(Channel::System).to_capture(system.ts_ms), 0);
+
+        mic_tx.send(frame(yogurt_audio::Channel::Mic)).unwrap();
+        let mic = tokio::time::timeout(timeout, audio_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mic.channel, Channel::Mic);
+        assert_eq!(mic.ts_ms, 0);
+        assert!(clocks.get(Channel::Mic).to_capture(mic.ts_ms) >= 2_000);
+
+        drop((mic_tx, sys_tx));
+        tokio::time::timeout(timeout, pump).await.unwrap().unwrap();
     }
 
     /// Symmetric BL-04 case: mic closes first, system survives.

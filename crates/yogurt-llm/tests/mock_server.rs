@@ -28,6 +28,17 @@ impl wiremock::Match for ReasoningSplit {
     }
 }
 
+/// Matches a body whose `reasoning_effort` equals the given value, or with `None` a body without one.
+struct ReasoningEffort(Option<&'static str>);
+
+impl wiremock::Match for ReasoningEffort {
+    fn matches(&self, request: &Request) -> bool {
+        serde_json::from_slice::<serde_json::Value>(&request.body)
+            .ok()
+            .is_some_and(|body| body.get("reasoning_effort").and_then(|e| e.as_str()) == self.0)
+    }
+}
+
 /// Matches a body whose `thinking.type` equals the given value, or with `None` a body with no `thinking` key.
 struct Thinking(Option<&'static str>);
 
@@ -86,6 +97,7 @@ async fn minimax_requests_separate_reasoning() {
         .and(path("/chat/completions"))
         .and(ReasoningSplit(true))
         .and(Thinking(Some("disabled")))
+        .and(ReasoningEffort(None))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "model": "MiniMax-M3",
             "choices": [{
@@ -109,31 +121,33 @@ async fn minimax_requests_separate_reasoning() {
 }
 
 #[tokio::test]
-async fn minimax_flash_keeps_its_required_thinking() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/chat/completions"))
-        .and(ReasoningSplit(true))
-        .and(Thinking(None))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "model": "MiniMax-M3.1-Flash",
-            "choices": [{ "message": { "role": "assistant", "content": "ok" } }]
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
+async fn minimax_models_that_always_think_keep_thinking_at_low_effort() {
+    for model in ["MiniMax-M4", "MiniMax-M3.1-Flash"] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(ReasoningSplit(true))
+            .and(Thinking(None))
+            .and(ReasoningEffort(Some("low")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "model": model,
+                "choices": [{ "message": { "role": "assistant", "content": "ok" } }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
 
-    let client =
-        OpenAiCompatClient::new(server.uri(), "sk-test".into(), "MiniMax-M3.1-Flash".into());
-    let response = client
-        .complete(ChatRequest {
-            messages: vec![ChatMessage::user("hi")],
-            stream: false,
-        })
-        .await
-        .expect("client call ok");
+        let client = OpenAiCompatClient::new(server.uri(), "sk-test".into(), model.into());
+        let response = client
+            .complete(ChatRequest {
+                messages: vec![ChatMessage::user("hi")],
+                stream: false,
+            })
+            .await
+            .unwrap_or_else(|e| panic!("{model}: {e}"));
 
-    assert_eq!(response.content, "ok");
+        assert_eq!(response.content, "ok");
+    }
 }
 
 /// A reasoning model's leaked `<think>…</think>` must be scrubbed even though the request carried `reasoning_split: true`.

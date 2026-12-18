@@ -15,6 +15,7 @@ pub(crate) async fn stream(
             stream: true,
             reasoning_split: client.split_reasoning(),
             thinking: client.thinking(),
+            reasoning_effort: client.reasoning_effort(),
             stream_options: usage.then_some(types::StreamOptions {
                 include_usage: true,
             }),

@@ -20,11 +20,10 @@ use std::time::Duration;
 /// The timer resets on every read, so a long stream that keeps sending runs to completion.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Budget for a client whose `stream` does not actually stream and must finish generating before it yields (the agent CLIs in `cli.rs`).
+/// Budget for a client that may wait through full generation before yielding a text chunk (the agent CLIs in `cli.rs`).
 ///
 /// Against an HTTP provider `stream()` resolves at the response headers, so `HTTP_TIMEOUT` only has to cover a handshake.
-/// `CliClient::stream` runs the subprocess to completion first, so the budget has to cover full generation.
-/// `claude --model haiku` ignores `--effort low` and can spend 90+ s thinking on a short answer.
+/// `codex`, `copilot` and `cursor-agent` emit their answer only once a turn completes, and `claude --model haiku` ignores `--effort low` and can spend 90+ s thinking before its first text delta.
 /// A wedged process is still bounded by the adapter's own `CLI_TIMEOUT`.
 /// It also caps a whole HTTP call, so a provider that keeps sending bytes, keep-alives included, cannot run or bill forever.
 const GENERATION_TIMEOUT: Duration = Duration::from_secs(300);
@@ -150,13 +149,22 @@ impl OpenAiCompatClient {
     }
 
     /// MiniMax reasoning models spend an unpredictable 700-5700 hidden reasoning tokens per call, which makes a call slow and its length unpredictable.
-    /// Enhance and chat are extraction jobs, so thinking is switched off.
-    /// `reasoning_effort` is ignored by their API; only `thinking.type = "disabled"` works.
-    /// Flash models reject it with a 400 ("requires adaptive thinking"), so they get no `thinking` field.
+    /// Enhance and chat are extraction jobs, so MiniMax-M3, the one model that accepts `thinking.type = "disabled"`, gets thinking switched off.
+    /// Every other MiniMax model rejects that with a 400 ("requires adaptive thinking"), so it gets no `thinking` field.
     #[doc(hidden)]
     pub(crate) fn thinking(&self) -> Option<types::Thinking> {
-        (self.split_reasoning() && !self.model.to_ascii_lowercase().contains("flash"))
+        self.is_minimax_m3()
             .then_some(types::Thinking { r#type: "disabled" })
+    }
+
+    /// A MiniMax model that always thinks defaults to `max` effort, which took M4 29 s to its first word on an enhance, against 4 s at `low`.
+    #[doc(hidden)]
+    pub(crate) fn reasoning_effort(&self) -> Option<&'static str> {
+        (self.split_reasoning() && !self.is_minimax_m3()).then_some("low")
+    }
+
+    fn is_minimax_m3(&self) -> bool {
+        self.model.eq_ignore_ascii_case("minimax-m3")
     }
 
     /// List the model ids the provider's `/models` endpoint advertises.
@@ -223,6 +231,7 @@ impl LlmClient for OpenAiCompatClient {
             stream: false,
             reasoning_split: self.split_reasoning(),
             thinking: self.thinking(),
+            reasoning_effort: self.reasoning_effort(),
             stream_options: None,
         };
         let resp = send(

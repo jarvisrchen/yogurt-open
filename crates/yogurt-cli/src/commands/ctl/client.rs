@@ -4,7 +4,18 @@
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::Duration;
+
+// ctl only speaks plain HTTP to 127.0.0.1. Loading Keychain roots costs about 100 ms per client.
+static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .tls_built_in_root_certs(false)
+        .build()
+        .expect("build loopback HTTP client")
+});
 
 /// `just dev` / `port-guard.sh` widen a busy default port by up to 20, so a scan covers the same window.
 pub const PORT_RANGE: std::ops::RangeInclusive<u16> = 7878..=7898;
@@ -141,11 +152,11 @@ pub enum StatusTarget {
     Scanned(Vec<Instance>),
 }
 
-pub async fn discover_for_status(http: &reqwest::Client, explicit: Option<u16>) -> StatusTarget {
+pub async fn discover_for_status(explicit: Option<u16>) -> StatusTarget {
     if let Some(port) = port_precedence(explicit, env_port()) {
-        return StatusTarget::Explicit(port, probe_health(http, port).await);
+        return StatusTarget::Explicit(port, probe_health(&HTTP, port).await);
     }
-    StatusTarget::Scanned(scan(http).await)
+    StatusTarget::Scanned(scan(&HTTP).await)
 }
 
 /// Discovery for every command except `status`.
@@ -200,22 +211,19 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn new(http: reqwest::Client, port: u16, token: String) -> Self {
-        Self { http, port, token }
-    }
-
-    /// Resolve a target server and load the session token. Used by every subcommand except `status`, `detect`, and `windows`.
+    /// Resolve a target server before reading the session token.
     pub async fn discover(explicit_port: Option<u16>) -> Result<Self, CtlError> {
-        let http = reqwest::Client::new();
-        let instance = resolve(&http, explicit_port).await?;
-        let token = read_session_token()?;
-        Ok(Self::new(http, instance.port, token))
+        let instance = resolve(&HTTP, explicit_port).await?;
+        Self::at_port(instance.port)
     }
 
-    /// Skips discovery; used when a meeting URL already named the port.
+    /// The port is known from discovery or a meeting URL.
     pub fn at_port(port: u16) -> Result<Self, CtlError> {
-        let token = read_session_token()?;
-        Ok(Self::new(reqwest::Client::new(), port, token))
+        Ok(Self {
+            http: HTTP.clone(),
+            port,
+            token: read_session_token()?,
+        })
     }
 
     fn url(&self, path: &str) -> String {

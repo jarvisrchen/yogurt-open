@@ -19,7 +19,7 @@ vi.mock("../lib/api/settings", async () => {
   };
 });
 
-function renderToggle(micMuted: boolean, recording = true) {
+function renderToggle(micMuted: boolean, recording = true, device: string | null = "USB") {
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
@@ -28,6 +28,7 @@ function renderToggle(micMuted: boolean, recording = true) {
     title: "Weekly sync",
     started_at: 0,
     mic_muted: micMuted,
+    mic_device: device,
   });
   return {
     qc,
@@ -42,6 +43,18 @@ function renderToggle(micMuted: boolean, recording = true) {
 describe("MicMuteToggle", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it("warns in system-only mode and ignores M until a microphone is active", async () => {
+    const { qc } = renderToggle(false, true, null);
+    expect(screen.getByRole("status")).toHaveTextContent(/system audio only.*your voice/i);
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "m" });
+    expect(audioApi.setMicMuted).not.toHaveBeenCalled();
+
+    qc.setQueryData(activeRecordingKey, { id: "meeting-1", mic_device: "USB", mic_muted: false });
+    expect(await screen.findByRole("button", { name: /pause mic/i })).toBeEnabled();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 
   it("renders as 'Pause mic' when unmuted", async () => {

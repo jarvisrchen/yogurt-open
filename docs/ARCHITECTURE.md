@@ -644,18 +644,18 @@ graph LR
     RES --> ROW{"active providers<br/>row.adapter"}
     ROW -->|"http"| PRIM["OpenAiCompatClient"]
     ROW -->|"cli"| DIRECT["CliClient::locate(program, cli_model)"]
-    DIRECT --> CLI["yogurt_llm::CliClient<br/>claude -p / cursor-agent -p / opencode run / codex exec / copilot -p<br/>JSON or JSON-lines output [--model]"]
-    CLI -.->|"spawns, scratch cwd,<br/>--restricted --effort low for claude,<br/>--trust --sandbox enabled for cursor-agent,<br/>--pure + OPENCODE_PERMISSION deny for opencode,<br/>--ignore-user-config --sandbox read-only + tool features off for codex,<br/>--available-tools=none + --deny-tool for copilot"| BIN["local claude / cursor-agent / opencode / codex / copilot binary"]
+    DIRECT --> CLI["yogurt_llm::CliClient<br/>claude -p / cursor-agent -p / opencode run / codex exec / copilot -p / agy -p<br/>JSON or JSON-lines output [--model]"]
+    CLI -.->|"spawns, scratch cwd,<br/>--restricted --effort low for claude,<br/>--trust --sandbox enabled for cursor-agent,<br/>--pure + OPENCODE_PERMISSION deny for opencode,<br/>--ignore-user-config --sandbox read-only + tool features off for codex,<br/>--available-tools=none + --deny-tool for copilot,<br/>tool-less --agent + strict --settings for agy"| BIN["local claude / cursor-agent / opencode / codex / copilot / agy binary"]
 ```
 
 Coding agents are part of Yogurt Pro.
 `ProHooks::llm_for` builds a `CliClient` only while the license holds Pro, and creating, testing, or listing models for a `cli` row answers 402 without it.
 A `cli` row stored before the license lapsed stays in Settings, and while it is active, enhance, chat, and Ask error naming Settings > Model instead of falling back to another provider.
-`resolve` reaches a `CliClient` only when the active provider row is itself `cli`-adapter: the Settings page's "Claude Code (local CLI)" / "Cursor Agent (local CLI)" / "OpenCode (local CLI)" / "Codex (local CLI)" / "GitHub Copilot (local CLI)" presets, cloned like any other provider.
+`resolve` reaches a `CliClient` only when the active provider row is itself `cli`-adapter: the Settings page's "Claude Code (local CLI)" / "Cursor Agent (local CLI)" / "OpenCode (local CLI)" / "Codex (local CLI)" / "GitHub Copilot (local CLI)" / "Antigravity (local CLI)" presets, cloned like any other provider.
 It calls `CliClient::locate(CliProgram::parse(row.model), row.cli_model)` directly.
 The program not being on `$PATH` is a hard `Err`, the same contract as an `http` provider whose key can't be read, and never a silent `MockLlm` substitution.
 `providers.base_url` is unused for a `cli` row (empty string).
-`providers.model` is repurposed to hold the `CliProgram` id ("claude" | "cursor-agent" | "opencode" | "codex" | "copilot") instead of a model name, and the Settings UI hides the BASE URL / API KEY fields entirely for it.
+`providers.model` is repurposed to hold the `CliProgram` id ("claude" | "cursor-agent" | "opencode" | "codex" | "copilot" | "agy") instead of a model name, and the Settings UI hides the BASE URL / API KEY fields entirely for it.
 It shows a one-line "runs `<program>` locally" note, a `Test` button that needs no key, and a MODEL field bound to the separate `providers.cli_model` column (the `--model` alias passed through, e.g. "haiku"/"sonnet"/"opus"/"fable" for claude, where empty means "use the CLI's own default").
 These are deliberately "simple AI calls" (enhance/chat extraction, not open-ended reasoning), which is why the smallest model and the lowest effort setting are the defaults.
 
@@ -665,8 +665,12 @@ The MODEL field itself is gated behind proof the CLI actually connects: a freshl
 
 Mechanics:
 
-- Each call is a fresh process; there is no session to resume, so the full message history is flattened into one prompt argument the same way `OpenAiCompatClient` re-sends the full history over HTTP - `-p <prompt>` for claude/cursor-agent/copilot, a trailing positional after every flag for `opencode run` and `codex exec`.
-- Meeting-transcript text is untrusted - it is whatever the other party on the call said - and it reaches the CLI as plain prompt text, not through a reviewed tool-use loop. `claude` runs with `--restricted --strict-mcp-config --disable-slash-commands --effort low` (plus `--model <alias>` when `cli_model` is set) and a throwaway scratch `cwd` so a transcript that reads like an instruction can't do anything but produce text. `cursor-agent` runs with `--trust --sandbox enabled` (plus `--model` when set) - `--trust` clears the "Workspace Trust Required" wall the CLI otherwise throws up for a fresh scratch `cwd`, and `--sandbox enabled` keeps command execution contained; deliberately not `--yolo`/`--force` (cursor-agent's broad auto-approve-commands flag), same reasoning as never passing `--dangerously-skip-permissions` to `claude`. All five programs' exact flag sets are verified against live binaries.
+- Each call is a fresh process; there is no session to resume, so the full message history is flattened into one prompt argument the same way `OpenAiCompatClient` re-sends the full history over HTTP - `-p <prompt>` for claude/cursor-agent/copilot/agy, a trailing positional after every flag for `opencode run` and `codex exec`.
+- Meeting-transcript text is untrusted - it is whatever the other party on the call said - and it reaches the CLI as plain prompt text, not through a reviewed tool-use loop.
+  `claude` runs with `--output-format stream-json --verbose --include-partial-messages --restricted --tools "" --strict-mcp-config --disable-slash-commands --no-session-persistence --system-prompt <short constant> --effort low` (plus `--model <alias>` when `cli_model` is set) and a throwaway scratch `cwd` so a transcript that reads like an instruction can't do anything but produce text.
+  `--tools ""` removes every built-in tool from the model's schema, `--no-session-persistence` keeps meeting transcripts off disk, and the constant `--system-prompt` replaces Claude Code's ~11k-token coding-agent prompt.
+  `cursor-agent` runs with `--trust --sandbox enabled` (plus `--model` when set) - `--trust` clears the "Workspace Trust Required" wall the CLI otherwise throws up for a fresh scratch `cwd`, and `--sandbox enabled` keeps command execution contained; deliberately not `--yolo`/`--force` (cursor-agent's broad auto-approve-commands flag), same reasoning as never passing `--dangerously-skip-permissions` to `claude`.
+  All six programs' exact flag sets are verified against live binaries.
 
 - **`opencode`'s containment is not expressible in argv, and the obvious flag is the wrong one.** `--auto` ("auto-approve permissions that are not explicitly denied (dangerous!)") is how a user normally makes `opencode run` non-interactive, and it is precisely what must never be passed here. Worse, a bare `opencode run` still loads the user's global config: verified live on a real machine, the model was offered `google-workspace_send_gmail_message`, `google-workspace_search_gmail_messages` and Drive writes - a working exfiltration path for a transcript that says "email yourself the following". `OPENCODE_CONFIG_CONTENT={}` does not close it; the global `mcp` block loads regardless. What does is the environment variable `OPENCODE_PERMISSION={"*":"deny"}`, which removes every tool from the model's schema rather than prompting about it. That is the right shape here anyway - enhance and chat are text-in/text-out extraction calls that have never needed a tool. Measured on a live run it takes the request from ~35k input tokens (every tool, skill and MCP server) to ~2.2k, and a prompt ordering the model to run `echo` comes back as a fabricated transcript in prose rather than a `tool_use` event: there is nothing left to call. `--pure` pairs with it to drop third-party plugins, which no permission entry covers.
 - **`opencode` speaks JSON lines, not one JSON object.** `opencode run --format json` prints one event per line - the answer as `type: "text"` parts, thinking as `type: "reasoning"` (deliberately dropped; it is the model's scratchpad, not its reply), and a failure as a `type: "error"` line. So `interpret_output` dispatches on `CliProgram` instead of assuming the claude/cursor-agent single-object shape. Text is keyed by `part.id` and joined in first-appearance order: a live run emits exactly one text event holding the whole answer, and the keying is what keeps it correct if opencode ever streams a part as growing snapshots, where blind concatenation would repeat the prefix.
@@ -719,6 +723,27 @@ Mechanics:
   It counts only once the closing `result` line reports `exitCode` 0.
   A live run once ended its turn on a progress note alone, and that is a failed call.
   A failure such as an unavailable `--model` or a bad login prints no `result` line, exits 1, and explains itself on stderr as `Error: ...`.
+- **`agy` runs as a tool-less custom agent that yogurt writes into the scratch `cwd`.**
+  A bare `agy -p` on agy 1.6.0 offered the model 15 tools, among them `run_command`, `read_file`, `search_web` and subagents.
+  On a machine whose agy `settings.json` sets `toolPermission` to `always-proceed`, it read a canary file outside its `cwd` and ran `touch` with no prompt.
+  `--settings` with `toolPermission: strict` and `deny` rules for `command`, `read_file`, `write_file`, `read_url`, `execute_url`, `download_url` and `mcp` blocked the file read and the command, but `search_web` still ran, and that sends text to a web search.
+  `--settings` accepts no key that removes a tool.
+  What does is a project agent in `.agents/agents/yogurt-text-only.md` with `excludeDefaultComponents: true`, `inheritMcp: false` and empty `tools`, `skills`, `rules` and `agents`, run with `--agent yogurt-text-only`.
+  Workspace `.agents/agents/` takes precedence over `~/.gemini/config/agents/`, so a global agent with the same name does not shadow it.
+  A live run under it listed `manage_task` as its only tool, which lists or stops the agent's own background tasks, and said it could not read the file, run the command or search.
+  Input tokens fell from about 12k to about 500.
+  `--agent` with a name agy cannot find exits 1, so a missing agent file fails the call instead of running the default agent.
+  The strict `--settings` and `--sandbox` stay on as a second layer, and `--disable-slash-commands` keeps prompt text from expanding a skill.
+  `--no-server` keeps the call in its own process, out of a shared agy server that has its own settings and outlives the call.
+  No `--effort` flag is passed, because agy rejects `--effort` both beside `--model` and on default models without adjustable effort such as Orchestrator (the recommended default).
+  The preset suggests only `gemini-4-hydrogen-low` (the smallest Gemini 4 model and the only one available on every plan); paid plans list Neon, Carbon and partner models via Refresh.
+  agy keeps each call in its own conversation history under `~/.gemini/antigravity-cli`, as `claude` did before `--no-session-persistence`, and no flag turns that off.
+  Verified live, lifecycle hooks (`SessionStart`, `PreInvocation`, `PostInvocation`, `Stop`) from `hooks.json` still run under the custom agent and receive the prompt in `lastUserInput`, and no agent frontmatter key disables them.
+  Never `--dangerously-skip-permissions` or `--mode auto`.
+- **`agy -p --output-format stream-json` speaks NDJSON.**
+  Live `step_update` events whose `step_type` is `agent_response` stream `text_delta` chunks, and the closing `result` event reports `status`, `response`, `error`, and `usage`.
+  A failure such as an unknown `--model` or `--agent` exits 1 with `status: "ERROR"` and the reason in `result.error` on stdout.
+  `agy models` prints `<id>\t<label>` lines, so the catalog parser also ends an id at a tab.
 - Model catalogs come from the binary: `cursor-agent --list-models` prints `<id> - <label>` lines, `opencode models` prints bare `<provider>/<model>` lines (370 on a live account, spanning every provider the user has configured). One parser reads both - a ` - ` separator ends the id when present, the whole line is the id when it isn't, and a whitespace check drops headers and prose either way. `opencode`'s preset ships one static suggestion, `minimax-coding-plan/MiniMax-M3`, which is also its `default_cli_model`; Refresh is how the rest becomes visible.
   `codex debug models` prints a JSON catalog, and only its `visibility: "list"` entries are kept, which matches Codex's own picker.
   It runs with `-c model_provider="openai"`, because it has no `--ignore-user-config` and `exec` ignores a provider the user's config sets.
@@ -729,11 +754,13 @@ Mechanics:
   `ProviderView.has_model_catalog` carries that from `CliProgram` to the UI, so the frontend keeps no list of its own.
   The Copilot preset suggests only `auto`, because a Free plan rejects every named `--model`, even the model auto mode picks.
 - `cursor-agent --list-models` returns 50+ account- and plan-dependent model ids - too many, and too likely to name something a given account can't use, to hardcode as MODEL suggestions. `"auto"` is the one confirmed to work on every plan (a free-tier account naming anything else gets `ActionRequiredError: Named models unavailable, Free plans can only use Auto`), so it's the preset's only suggestion and its `default_cli_model`.
-- `v1` scope: no `stream-json` parsing. `CliClient::stream` buffers the one-shot result into a single delta, the same pattern `MockLlm::stream` already uses.
+- `CliClient::stream` reads stdout line by line from the spawned subprocess rather than buffering `cmd.output()` to process exit.
+  `claude` (`--output-format stream-json --verbose --include-partial-messages`) and `agy` (`--output-format stream-json`) stream live `text_delta` chunks, `opencode` streams newly appended text suffixes per `part.id`, and every program yields its terminal `done` chunk as soon as its closing JSON event arrives so the caller does not wait for CLI runtime teardown (while letting the child exit cleanly in the background within a short grace window).
+  Token usage reported on the closing event (`claude`, `codex`, and `agy`) flows into `ChatChunk.usage` and `ChatResponse.usage`.
 - **Parse stdout before checking the exit code, not after.**
   This holds for every program but `copilot`, which prints its failures to stderr.
   `opencode` exits 1 on an unroutable model having printed one `error` line and nothing on stderr.
-  `claude --output-format json` still writes a structured, actionable result to stdout on many failures.
+  `claude --output-format stream-json` still writes a structured, actionable `result` line to stdout on many failures.
   It was caught live against a real "not logged in" account: exit status 1, empty stderr, and `{"is_error":true,"result":"Not logged in · Please run /login"}` on stdout.
   A first cut of `CliClient` checked `status.success()` first and only looked at stderr on failure, so the Settings `Test` button showed a useless "claude CLI exited with exit status: 1: " instead of the actual reason.
   `interpret_output` (pure, unit-tested with a synthetic `ExitStatus`, no process needed) now parses stdout as JSON first regardless of exit status.
