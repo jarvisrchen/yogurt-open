@@ -13,7 +13,7 @@ interface FoldProps {
 
 // The length of `.fold`'s grid-template-rows transition in index.css.
 // A timer rather than `transitionend`, which never fires under a hidden ancestor or a cancelled transition.
-const FOLD_MS = 220;
+export const FOLD_MS = 220;
 
 // Guarded because jsdom has no `matchMedia`, same as `lib/theme.ts`.
 export const reduced = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;

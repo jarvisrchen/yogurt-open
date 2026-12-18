@@ -7,7 +7,7 @@ import { useVoiceHistory } from "../../lib/api/voice";
 import { formatCount } from "../library/pagination";
 import { LABEL } from "../settings/labelClass";
 import { hotkeyKeys } from "../../lib/hotkey";
-import { navRow, useNavPill } from "../NavPill";
+import { navRow, navScroll, useNavPill } from "../NavPill";
 import { Slot, slots } from "../../slots";
 
 const ROW = "px-3 py-1.5 rounded-button text-ui flex items-center gap-1.5";
@@ -30,7 +30,7 @@ export function VoiceNav() {
 
   return (
     <>
-      <div className="px-4 pb-3">
+      <div className="px-4">
         <p className="rounded-button border border-line bg-card px-3 py-2.5 text-meta text-mut leading-relaxed">
           {general && !general.voice_enabled ? (
             <>
@@ -55,41 +55,43 @@ export function VoiceNav() {
         </p>
       </div>
 
-      <nav ref={group} className="relative">
-        {pill}
-        <div className="px-2 flex flex-col gap-0.5">
-          <Row
-            to="/voice"
-            active={pathname === "/voice" && !app}
-            icon={<House size={14} className="shrink-0" aria-hidden />}
-            label="Home"
-            count={history?.count}
-          />
-          <Slot of={slots.voiceSidebar} />
-        </div>
+      <div className={navScroll}>
+        <nav ref={group} className="relative">
+          {pill}
+          <div className="px-2 flex flex-col gap-0.5">
+            <Row
+              to="/voice"
+              active={pathname === "/voice" && !app}
+              icon={<House size={14} className="shrink-0" aria-hidden />}
+              label="Home"
+              count={history?.count}
+            />
+            <Slot of={slots.voiceSidebar} />
+          </div>
 
-        <div className={`relative px-5 pt-5 pb-1 ${LABEL}`}>History</div>
-        <div className="px-2 flex flex-col gap-0.5">
-          <Row to="/voice/hands-free" active={handsFree} label="Hands-free" count={history?.hands_free_count} />
-        </div>
+          <div className={`relative px-5 pt-5 pb-1 ${LABEL}`}>History</div>
+          <div className="px-2 flex flex-col gap-0.5">
+            <Row to="/voice/hands-free" active={handsFree} label="Hands-free" count={history?.hands_free_count} />
+          </div>
 
-        <div className={`relative px-5 pt-5 pb-1 ${LABEL}`}>Apps</div>
-        <div className="px-2 flex flex-col gap-0.5">
-          {history && history.apps.length === 0 ? (
-            <p className="px-3 py-1 text-meta text-mut">No saved dictations</p>
-          ) : (
-            history?.apps.map((a) => (
-              <Row
-                key={a.name}
-                to={`/voice?${new URLSearchParams({ app: a.name })}`}
-                active={app === a.name}
-                label={a.name}
-                count={a.count}
-              />
-            ))
-          )}
-        </div>
-      </nav>
+          <div className={`relative px-5 pt-5 pb-1 ${LABEL}`}>Apps</div>
+          <div className="px-2 flex flex-col gap-0.5">
+            {history && history.apps.length === 0 ? (
+              <p className="px-3 py-1 text-meta text-mut">No saved dictations</p>
+            ) : (
+              history?.apps.map((a) => (
+                <Row
+                  key={a.name}
+                  to={`/voice?${new URLSearchParams({ app: a.name })}`}
+                  active={app === a.name}
+                  label={a.name}
+                  count={a.count}
+                />
+              ))
+            )}
+          </div>
+        </nav>
+      </div>
     </>
   );
 }

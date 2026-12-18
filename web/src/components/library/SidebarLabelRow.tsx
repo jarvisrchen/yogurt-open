@@ -32,6 +32,7 @@ export function SidebarLabelRow({ label, inArchive }: Props) {
     isHexColor(label.color) ? label.color : DEFAULT_CUSTOM_COLOR,
   );
   const wrapperRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const update = useUpdateLabel();
   const del = useDeleteLabel();
   const { pathname, search } = useLocation();
@@ -50,6 +51,11 @@ export function SidebarLabelRow({ label, inArchive }: Props) {
     document.addEventListener("mousedown", onDown);
     return () => document.removeEventListener("mousedown", onDown);
   }, [menuOpen, label.color]);
+
+  // The sidebar's scroll region clips the menu, so a row near its bottom scrolls the whole menu into view, again when a confirm grows it.
+  useEffect(() => {
+    if (menuOpen) menuRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [menuOpen, confirming]);
 
   function commitCustomColor(hex: string) {
     if (isHexColor(hex)) update.mutate({ id: label.id, color: hex });
@@ -132,6 +138,7 @@ export function SidebarLabelRow({ label, inArchive }: Props) {
       </NavLink>
       {menuOpen && (
         <div
+          ref={menuRef}
           role="menu"
           className="absolute right-0 top-full mt-1 bg-card border border-line rounded-card shadow-pop py-2 px-3 min-w-50 z-20 text-ui"
         >

@@ -28,16 +28,21 @@ vi.mock("../../lib/api/meetings", () => ({
   useCreateMeeting: vi.fn(),
 }));
 
+const entitlements = vi.hoisted(() => ({ pro: false }));
 vi.mock("../../lib/entitlements", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../lib/entitlements")>()),
-  useEntitlements: () => ({ pro: false, loading: false }),
+  useEntitlements: () => ({ pro: entitlements.pro, loading: false }),
 }));
 
 vi.mock("../../lib/api/settings", () => ({
   settingsApi: { get: vi.fn() },
 }));
 
-afterEach(() => cleanup());
+afterEach(() => {
+  cleanup();
+  entitlements.pro = false;
+  localStorage.removeItem(LABEL_SORT_KEY);
+});
 
 function renderSidebar(path = "/") {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -350,5 +355,106 @@ describe("Sidebar — Labels section", () => {
     expect(reorder).toHaveBeenCalledWith(["l3", "l1", "l2", "l4"]);
 
     localStorage.removeItem(LABEL_SORT_KEY);
+  });
+});
+
+describe("Sidebar — labels past the first ten", () => {
+  function mockLabels(n: number, createLabel = vi.fn()) {
+    vi.mocked(useLabels).mockReturnValue({
+      data: Array.from({ length: n }, (_, i) => ({
+        id: `l${i + 1}`,
+        name: `Label ${String(i + 1).padStart(2, "0")}`,
+        color: "blue",
+        meeting_count: 0,
+        archived_count: 0,
+        position: i,
+        updated_at: i,
+      })),
+    } as unknown as ReturnType<typeof useLabels>);
+    vi.mocked(useUpdateLabel).mockReturnValue({ mutate: vi.fn() } as unknown as ReturnType<typeof useUpdateLabel>);
+    vi.mocked(useDeleteLabel).mockReturnValue({
+      mutate: vi.fn(),
+      mutateAsync: vi.fn(),
+      isPending: false,
+    } as unknown as ReturnType<typeof useDeleteLabel>);
+    vi.mocked(useCreateMeeting).mockReturnValue({
+      mutateAsync: vi.fn(),
+      isPending: false,
+    } as unknown as ReturnType<typeof useCreateMeeting>);
+    vi.mocked(useCreateLabel).mockReturnValue({
+      mutate: createLabel,
+      isPending: false,
+    } as unknown as ReturnType<typeof useCreateLabel>);
+    vi.mocked(useReorderLabels).mockReturnValue({ mutate: vi.fn() } as unknown as ReturnType<typeof useReorderLabels>);
+    vi.mocked(settingsApi.get).mockResolvedValue({ providers: [] } as never);
+  }
+  const labelLinks = () => screen.getAllByRole("link", { name: /Label \d\d/ });
+
+  it("shows ten labels and folds the rest behind Show more", () => {
+    mockLabels(11);
+    renderSidebar();
+
+    expect(labelLinks()).toHaveLength(10);
+    const toggle = screen.getByRole("button", { name: "Show more, 1 label" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+
+    fireEvent.click(toggle);
+    expect(labelLinks()).toHaveLength(11);
+    expect(screen.getByRole("button", { name: "Show less" })).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("has no toggle with ten labels or fewer", () => {
+    mockLabels(10);
+    renderSidebar();
+
+    expect(labelLinks()).toHaveLength(10);
+    expect(screen.queryByRole("button", { name: /Show (more|less)/ })).not.toBeInTheDocument();
+  });
+
+  it("opens the fold on arrival at a label past the first ten, and lets it close there", () => {
+    mockLabels(12);
+    renderSidebar("/label/l12");
+
+    expect(screen.getByRole("link", { name: /Label 12/ })).toHaveAttribute("aria-current", "page");
+    const toggle = screen.getByRole("button", { name: "Show less" });
+    fireEvent.click(toggle);
+    expect(screen.getByRole("button", { name: "Show more, 2 labels" })).toHaveAttribute("aria-expanded", "false");
+  });
+
+  function addLabel(name: string) {
+    fireEvent.click(screen.getByRole("button", { name: "New label" }));
+    const input = screen.getByPlaceholderText("Label name");
+    fireEvent.change(input, { target: { value: name } });
+    fireEvent.keyDown(input, { key: "Enter" });
+  }
+  // Answers like the server: a taken name, matched without case, returns the existing label.
+  const createAnswering = (existing: { id: string; name: string; position: number }) =>
+    vi.fn((vars: { name: string }, opts: { onSuccess: (l: unknown) => void }) =>
+      opts.onSuccess(
+        vars.name.toLowerCase() === existing.name.toLowerCase()
+          ? { ...existing, color: "blue", updated_at: existing.position }
+          : { id: `new-${vars.name}`, name: vars.name, color: "blue", position: 99, updated_at: 99 },
+      ),
+    );
+
+  it("opens the fold for a new label that sorts past the first ten", () => {
+    entitlements.pro = true;
+    mockLabels(11, createAnswering({ id: "l1", name: "Label 01", position: 0 }));
+    renderSidebar();
+
+    addLabel("Label 00");
+    expect(screen.getByRole("button", { name: "Show more, 1 label" })).toHaveAttribute("aria-expanded", "false");
+    addLabel("Zulu");
+    expect(screen.getByRole("button", { name: "Show less" })).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("keeps the fold shut when a taken name answers a label in the first ten", () => {
+    entitlements.pro = true;
+    localStorage.setItem(LABEL_SORT_KEY, "custom");
+    mockLabels(11, createAnswering({ id: "l3", name: "Label 03", position: 2 }));
+    renderSidebar();
+
+    addLabel("label 03");
+    expect(screen.getByRole("button", { name: "Show more, 1 label" })).toHaveAttribute("aria-expanded", "false");
   });
 });

@@ -80,3 +80,31 @@ test("after Voice and back, the Library nav pill keeps to its label row when the
   await expect(page.locator("aside").getByRole("textbox")).toBeVisible();
   await expect.poll(() => onCurrent(page)).toBe(true);
 });
+
+const LABELS = Array.from({ length: 40 }, (_, i) => ({
+  id: `l${i}`,
+  name: `Label ${String(i).padStart(2, "0")}`,
+  color: "blue",
+  meeting_count: 0,
+  archived_count: 0,
+  position: i,
+  updated_at: i,
+}));
+
+test("in a short window the sidebar shows ten labels and keeps Settings on screen", async ({ page }) => {
+  await page.setViewportSize({ width: 1200, height: 600 });
+  await open(page, "/", LABELS);
+  await expect(page.getByRole("link", { name: /^Label \d\d/ })).toHaveCount(10);
+  await expect(page.getByRole("button", { name: "Show more, 30 labels" })).toBeAttached();
+  await expect(page.getByRole("link", { name: "Settings", exact: true })).toBeInViewport({ ratio: 1 });
+});
+
+test("arriving at a label past the first ten opens the fold and scrolls the pill's row into view", async ({ page }) => {
+  await page.setViewportSize({ width: 1200, height: 600 });
+  await open(page, "/label/l39", LABELS);
+  const row = page.getByRole("link", { name: /^Label 39/ });
+  await expect(row).toHaveAttribute("aria-current", "page");
+  await expect(row).toBeInViewport({ ratio: 1 });
+  expect(await onCurrent(page)).toBe(true);
+  await expect(page.getByRole("link", { name: "Settings", exact: true })).toBeInViewport({ ratio: 1 });
+});

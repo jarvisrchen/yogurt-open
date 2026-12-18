@@ -173,6 +173,10 @@
   grid-template-rows: 0fr;
   opacity: 0;
 }
+/* The fold clips a moving row but not the nav pill painted over it from outside, so the pill waits out its row's fold. */
+:has(.fold:is([data-folded], [data-folding]) [aria-current="page"]) > .nav-pill {
+  visibility: hidden;
+}
 @media (prefers-reduced-motion: no-preference) {
   .fold {
     transition: grid-template-rows 220ms var(--ease-slide), opacity 180ms var(--ease-pop);

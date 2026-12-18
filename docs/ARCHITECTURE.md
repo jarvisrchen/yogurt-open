@@ -1105,6 +1105,7 @@ Moves use `--ease-slide` and scale and fade use `--ease-pop`.
   `Fold` times the fold with `FOLD_MS`, which must match the transition on `.fold`.
   Space folding rows with padding inside the fold rather than a list `gap`, or the gap stays through the fold and the rows below jump when it unmounts.
   `Fold.tsx` also exports `reduced()`, the one reduced-motion check for code that times an exit.
+  A nav pill hides while its row's fold moves, through one rule in `index.css`, since the fold clips the row but not the pill painted over it.
 - **Suggested titles.**
   Durations and curves come from `docs/.lavish/2026-11-12-suggested-titles-mocks.html`.
   The meeting page's chip unfolds under the title when an enhance brings names, and fades up from 3px after 120ms.
@@ -1125,6 +1126,8 @@ Moves use `--ease-slide` and scale and fade use `--ease-pop`.
   The Library, Stats, and Voice pages are children of one layout route, `WithSidebar` in `web/src/components/library/Sidebar.tsx`, which renders the sidebar beside an `<Outlet />`.
   The sidebar therefore stays mounted across every hop between them, so its pill and its Meetings | Voice switch slide as an ordinary change, and its open Archived labels group holds.
   Its Meetings rows are `LibraryNav`, a component of their own like `VoiceNav`, so each pill's hook mounts and unmounts with the rows it measures when the switch flips.
+  Each one wraps its pill's group in `navScroll` from `NavPill.tsx`, the one region that scrolls between the sidebar's top controls and Settings, so Settings stays on screen at any height and the pill scrolls with its rows.
+  The Labels list shows ten rows and folds the rest in a `Fold` behind Show more, which opens on arrival at one of them like Archived labels does, and the current row then scrolls into view once the fold has opened.
   A new page with the sidebar goes under that route rather than rendering `<Sidebar />` itself, which `web/src/designRules.test.ts` enforces, and `web/e2e/nav-pill.spec.ts` checks the slides.
   A thumb that slid carries `data-sliding`, and while any thumb in the app sidebar or the Settings nav's pill carries it, the `app-sidebar` or `settings-nav` group skips its crossfade and shows only its live self, so the old snapshot's thumb never fades out beside the new one.
   The meeting page's Enhanced and My notes and the dock's Recap and Transcript are tabs inside one page, so their thumbs slide with `useSlidingThumb` and `web/src/lib/useRise.ts` replays the page rise on the panel when the user picks a tab.

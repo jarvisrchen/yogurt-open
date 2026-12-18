@@ -19,12 +19,15 @@ export interface LabelWithCount extends Label {
   updated_at: number;
 }
 
+/** What a create answers, an existing label when the name was taken. */
+export type CreatedLabel = Label & Pick<LabelWithCount, "position" | "updated_at">;
+
 export const labelsKey = ["labels"] as const;
 
 export const labelsApi = {
   list: () => json<LabelWithCount[]>("/api/labels"),
   create: (name: string, color?: LabelColor) =>
-    json<Label>("/api/labels", {
+    json<CreatedLabel>("/api/labels", {
       method: "POST",
       body: JSON.stringify(color ? { name, color } : { name }),
     }),
@@ -51,7 +54,7 @@ export function useLabels(): UseQueryResult<LabelWithCount[], Error> {
 
 /** Find-or-create. */
 export function useCreateLabel(): UseMutationResult<
-  Label,
+  CreatedLabel,
   Error,
   { name: string; color?: LabelColor }
 > {
