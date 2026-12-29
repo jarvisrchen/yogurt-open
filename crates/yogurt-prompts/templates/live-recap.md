@@ -23,7 +23,7 @@ Recap so far:
 {earlier}
 </recap>
 
-New transcript lines, as `[mm:ss] speaker: text`, where `me` is the user:
+New transcript lines, as `[mm:ss] speaker: text`, where `me` is the user's microphone, which hears everyone when they share a room:
 
 <transcript>
 {lines}

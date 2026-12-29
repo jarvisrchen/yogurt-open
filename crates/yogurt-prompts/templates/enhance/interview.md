@@ -5,7 +5,7 @@ when: a job interview or a candidate debrief - questions asked, answers given, s
 - Role, background, and current situation.
 
 ## Questions and answers
-- One bullet per question, with the substance of the answer.
+- Group related questions and summarize the most revealing answers.
 
 ## Strengths
 - Evidence-backed positives.
@@ -14,4 +14,4 @@ when: a job interview or a candidate debrief - questions asked, answers given, s
 - Gaps, risks, and anything to probe further.
 
 ## Recommendation
-- Hire, no hire, or follow-up, and why.
+- Hire, no hire, or follow-up, and why (omit if no hiring decision was discussed on the call).

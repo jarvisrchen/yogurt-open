@@ -298,3 +298,32 @@ fn only_a_loopback_server_runs_locally() {
     assert!(!local("https://localhost.example.com/v1"));
     assert!(!local(""));
 }
+
+#[tokio::test]
+async fn a_reply_stopped_at_the_output_limit_is_marked_truncated() {
+    for (reason, truncated) in [("length", true), ("stop", false)] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(format!(
+                        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"Hi\"}},\"finish_reason\":\"{reason}\"}}]}}\n\ndata: [DONE]\n\n"
+                    )),
+            )
+            .mount(&server)
+            .await;
+        let client = OpenAiCompatClient::new(server.uri(), "sk-test".into(), "m".into());
+        let chunks: Vec<_> = client
+            .stream(ChatRequest {
+                messages: vec![ChatMessage::user("hi")],
+                stream: true,
+            })
+            .await
+            .unwrap()
+            .map(|c| c.unwrap())
+            .collect()
+            .await;
+        assert_eq!(chunks.iter().any(|c| c.truncated), truncated, "{reason}");
+    }
+}

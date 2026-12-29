@@ -53,6 +53,8 @@ pub struct ChatResponse {
 pub struct ChatChunk {
     pub delta: String,
     pub done: bool,
+    /// The provider stopped at its output limit, so the text ends partway.
+    pub truncated: bool,
     /// What the provider reported the whole call used. OpenAI-style providers send it in a chunk of its own after the `finish_reason` one.
     pub usage: Option<Usage>,
 }

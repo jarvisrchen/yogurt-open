@@ -15,3 +15,14 @@ const SIZE: Record<FieldSize, string> = {
 export function fieldClassName(size: FieldSize = "md", extra = ""): string {
   return `${BASE} ${SIZE[size]} ${extra}`.trim();
 }
+
+// Password-manager extensions skip a field marked with these; built-in browser managers ignore them.
+export const NO_PASSWORD_MANAGER = {
+  "data-1p-ignore": "",
+  "data-lpignore": "true",
+  "data-bwignore": "",
+  "data-form-type": "other",
+} as const;
+
+// For an API key: `new-password` keeps browsers from filling or overwriting a saved site login here.
+export const SECRET_FIELD = { autoComplete: "new-password", ...NO_PASSWORD_MANAGER } as const;

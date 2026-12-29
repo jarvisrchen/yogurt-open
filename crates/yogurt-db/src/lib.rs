@@ -5,6 +5,7 @@
 mod migrations;
 
 pub mod chat;
+pub mod cloud_sync;
 pub mod dictations;
 pub mod dictionary;
 pub mod keys;
@@ -19,6 +20,7 @@ pub mod stats_range;
 pub mod style;
 pub mod voice_setup;
 
+pub use cloud_sync::{CloudOutgoing, CloudTombstone, RemoteApplied, RemoteVersion};
 pub use labels::{Label, LabelRepo, LabelWithCount};
 pub use meetings::{
     ImportedLabel, ImportedMeeting, Meeting, MeetingFilter, MeetingPage, MeetingPatch, MeetingRepo,

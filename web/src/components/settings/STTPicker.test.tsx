@@ -126,6 +126,24 @@ describe("STTPicker — Cloud card", () => {
     });
   });
 
+  it("keeps the Deepgram key alone in its own form and saves on Enter", async () => {
+    renderPicker();
+    await waitFor(() => screen.getByTestId("cloud-stt-card"));
+
+    const input = screen.getByLabelText("Deepgram API key");
+    const form = input.closest("form");
+    expect(form).not.toBeNull();
+    expect(form!.querySelectorAll("input:not([type=password])")).toHaveLength(0);
+    expect(input).toHaveAttribute("autocomplete", "new-password");
+    expect(input).toHaveAttribute("data-1p-ignore");
+
+    fireEvent.change(input, { target: { value: "dg-enter-key" } });
+    fireEvent.submit(form!);
+    await waitFor(() => {
+      expect(settingsApiMock.setSttKey).toHaveBeenCalledWith("dg-enter-key");
+    });
+  });
+
   it("shows the 'applies to next recording' notice", async () => {
     renderPicker();
     await waitFor(() => screen.getByTestId("cloud-stt-card"));

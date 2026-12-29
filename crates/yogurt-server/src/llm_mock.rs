@@ -7,13 +7,15 @@ use futures_util::stream::{self, BoxStream, StreamExt};
 use serde::Deserialize;
 use yogurt_llm::{ChatChunk, ChatRequest, ChatResponse, LlmClient};
 
+pub(crate) const MODEL_NAME: &str = "mock";
+
 #[derive(Default, Clone)]
 pub struct MockLlm;
 
 #[async_trait]
 impl LlmClient for MockLlm {
     fn model_name(&self) -> String {
-        "mock".into()
+        MODEL_NAME.into()
     }
 
     async fn complete(&self, req: ChatRequest) -> Result<ChatResponse> {
@@ -38,11 +40,13 @@ impl LlmClient for MockLlm {
             Ok(ChatChunk {
                 delta: full,
                 done: false,
+                truncated: false,
                 usage: None,
             }),
             Ok(ChatChunk {
                 delta: String::new(),
                 done: true,
+                truncated: false,
                 usage: None,
             }),
         ]);
@@ -54,8 +58,8 @@ impl LlmClient for MockLlm {
 /// `<span data-transcript-link>` timestamp.
 fn build_mock_output(user: &str) -> String {
     let has_markers = user.contains("<user_notes>");
-    let (notes, transcript_json) = split_prompt(user);
-    let transcript: Vec<Seg> = serde_json::from_str(transcript_json).unwrap_or_default();
+    let (notes, transcript_raw) = split_prompt(user);
+    let transcript = parse_transcript(transcript_raw);
 
     let mut out = String::new();
     // The prompt asks the model to name the note format on the first line. The mock picks
@@ -103,21 +107,46 @@ fn split_prompt(user: &str) -> (&str, &str) {
         _ => return ("", "[]"),
     };
     let transcript = match (user.rfind("<transcript>"), user.rfind("</transcript>")) {
-        (Some(start), Some(end)) if start < end => {
-            let inner = &user[start + "<transcript>".len()..end];
-            let json_start = inner.find('[').unwrap_or(inner.len());
-            &inner[json_start..]
-        }
+        (Some(start), Some(end)) if start < end => &user[start + "<transcript>".len()..end],
         _ => "[]",
     };
     (notes.trim(), transcript.trim())
 }
 
+/// Accepts either raw JSON segments (default enhance fallback and direct unit tests) or
+/// `[mm:ss] speaker: text` lines from `render_enhance`, with no speaker for a one-microphone meeting, ignoring synthetic `[stt ...]` status lines.
+fn parse_transcript(raw: &str) -> Vec<Seg> {
+    if let Some(json_start) = raw.find('[') {
+        if let Ok(segs) = serde_json::from_str::<Vec<Seg>>(&raw[json_start..]) {
+            return segs
+                .into_iter()
+                .filter(|seg| yogurt_prompts::is_speech_text(&seg.text))
+                .collect();
+        }
+    }
+    raw.lines()
+        .filter_map(|line| {
+            let rest = line.trim().strip_prefix('[')?;
+            let (stamp, rest) = rest.split_once(']')?;
+            let (mins, secs) = stamp.trim().split_once(':')?;
+            let ts_sec = mins.parse::<u64>().ok()? * 60 + secs.parse::<u64>().ok()?;
+            let rest = rest.trim_start();
+            let labelled = ["me: ", "them: "].iter().find_map(|l| rest.strip_prefix(l));
+            let text = labelled.unwrap_or(rest);
+            if !yogurt_prompts::is_speech_text(text) {
+                return None;
+            }
+            Some(Seg {
+                ts_ms: ts_sec * 1000,
+                text: text.trim().to_string(),
+            })
+        })
+        .collect()
+}
+
 #[derive(Deserialize)]
 struct Seg {
     ts_ms: u64,
-    #[allow(dead_code)]
-    channel: String,
     text: String,
 }
 
@@ -225,5 +254,33 @@ mod tests {
             }
         }
         assert!(saw_done, "mock stream must emit a terminal done=true chunk");
+    }
+
+    #[tokio::test]
+    async fn parses_compacted_transcript_lines_including_long_meetings() {
+        let mock = MockLlm;
+        let prompt = r#"
+<transcript>
+[00:05] me: Quick standup on billing migration
+[120:05] Ship the retry queue: Friday
+</transcript>
+
+<user_notes>
+- billing
+</user_notes>
+"#;
+        let resp = mock
+            .complete(ChatRequest {
+                messages: vec![ChatMessage::user(prompt)],
+                stream: false,
+            })
+            .await
+            .unwrap();
+        let out = &resp.content;
+        assert!(out.starts_with("template: standup\n\n"), "{out}");
+        assert!(out.contains("- billing"), "{out}");
+        assert!(out.contains("data-ts=\"5\""), "{out}");
+        assert!(out.contains("data-ts=\"7205\""), "{out}");
+        assert!(out.contains("↳ 120:05"), "{out}");
     }
 }

@@ -602,6 +602,7 @@ mod tests {
                 ChatChunk {
                     delta: "hello".into(),
                     done: true,
+                    truncated: false,
                     usage: None,
                 },
                 ChatChunk {

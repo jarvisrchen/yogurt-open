@@ -30,6 +30,14 @@ While you talk, a small pill at the bottom of the screen shows the mic level, an
    You can instead pick a lone modifier such as Right Option, or a combo such as Option+E.
 4. Download the transcription model if Settings shows a Download button, then dictate.
 
+### If the shortcut stops working
+
+Yogurt checks every 2 seconds that macOS still sends it keys, and sets the shortcut up again when macOS has dropped it.
+A dictation in progress at that moment is saved to Voice history without a paste.
+If macOS refuses, Settings shows **Not running** and says why.
+The usual cause is a crash of the macOS window server, which logs you out and closes every app but leaves a yogurt in tmux running.
+That yogurt belongs to the login session that ended, so it cannot reach the new one: quit it and start it from a new terminal window, on a new tmux server if you use tmux.
+
 ## Microphone
 
 **Settings -> Voice -> Microphone** picks the mic Voice records from, separate from meetings.

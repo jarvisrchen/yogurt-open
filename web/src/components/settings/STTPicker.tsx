@@ -6,7 +6,7 @@ import { LocalSTTCard } from "./LocalSTTCard";
 import { RECOMMENDED_MODEL } from "./modelTypes";
 import { TestKeyButton } from "./TestKeyButton";
 import { Button } from "../Button";
-import { fieldClassName } from "../field";
+import { fieldClassName, SECRET_FIELD } from "../field";
 import { Pill } from "../Pill";
 import { LABEL } from "./labelClass";
 
@@ -111,9 +111,17 @@ export function STTPicker() {
           ) : (
             <div className="text-meta text-mut">No key stored yet.</div>
           )}
-          <div className="flex flex-wrap items-center gap-2 pt-1">
+          {/* Keep the key alone in its own form: browsers take a formless password field's neighbours for a login and fill the Settings search box. */}
+          <form
+            className="flex flex-wrap items-center gap-2 pt-1"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (keyDraft && !setSttKey.isPending) setSttKey.mutate(keyDraft);
+            }}
+          >
             <input
               type="password"
+              {...SECRET_FIELD}
               placeholder="Paste key…"
               aria-label="Deepgram API key"
               className={fieldClassName("md", "flex-1 font-mono placeholder:font-sans")}
@@ -121,10 +129,10 @@ export function STTPicker() {
               onChange={(e) => setKeyDraft(e.target.value)}
             />
             <Button
+              type="submit"
               variant="secondary"
               className="px-3 py-1.5"
               disabled={!keyDraft || setSttKey.isPending}
-              onClick={() => setSttKey.mutate(keyDraft)}
             >
               {setSttKey.isPending ? "Saving…" : "Save key"}
             </Button>
@@ -134,7 +142,7 @@ export function STTPicker() {
               hasStoredKey={!!q.data.deepgram_key_masked}
               testFn={settingsApi.testSttKey}
             />
-          </div>
+          </form>
         </div>
       </article>
 

@@ -56,6 +56,7 @@ impl LlmClient for MockChunksLlm {
                 Ok(ChatChunk {
                     delta: s.clone(),
                     done: false,
+                    truncated: false,
                     usage: None,
                 })
             })
@@ -63,6 +64,7 @@ impl LlmClient for MockChunksLlm {
         frames.push(Ok(ChatChunk {
             delta: String::new(),
             done: true,
+            truncated: false,
             usage: None,
         }));
         Ok(stream::iter(frames).boxed())

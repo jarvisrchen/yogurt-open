@@ -22,6 +22,9 @@ pub struct Label {
     pub position: i64,
     /// Unix ms, touched on rename/recolor and on apply/remove from a meeting. Backs the "Last updated" sidebar sort.
     pub updated_at: i64,
+    /// Unix ms of the last rename or recolor, 0 for none. Other Macs take the newest one.
+    #[serde(skip)]
+    pub renamed_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -47,7 +50,7 @@ impl LabelRepo {
     pub fn list_with_counts(&self) -> Result<Vec<LabelWithCount>> {
         self.db.with_conn(|conn| {
             let mut stmt = conn.prepare_cached(
-                "SELECT l.id, l.name, l.color, l.position, l.updated_at, COUNT(ml.meeting_id), COUNT(m.archived_at) \
+                "SELECT l.id, l.name, l.color, l.position, l.updated_at, l.renamed_at, COUNT(ml.meeting_id), COUNT(m.archived_at) \
                  FROM labels l \
                  LEFT JOIN meeting_labels ml ON ml.label_id = l.id \
                  LEFT JOIN meetings m ON m.id = ml.meeting_id \
@@ -62,9 +65,10 @@ impl LabelRepo {
                         color: r.get(2)?,
                         position: r.get(3)?,
                         updated_at: r.get(4)?,
+                        renamed_at: r.get(5)?,
                     },
-                    meeting_count: r.get(5)?,
-                    archived_count: r.get(6)?,
+                    meeting_count: r.get(6)?,
+                    archived_count: r.get(7)?,
                 })
             })?;
             let mut out = Vec::new();
@@ -116,12 +120,16 @@ impl LabelRepo {
                     }
                 }
             }
+            let changed = name.as_ref().is_some_and(|n| *n != current.name)
+                || color.as_ref().is_some_and(|c| *c != current.color);
             let new_name = name.unwrap_or(current.name);
             let new_color = color.unwrap_or(current.color);
             let now_ms = chrono::Utc::now().timestamp_millis();
+            // `updated_at` of its meetings stays, or a label change would beat a notes edit made on another Mac.
+            let renamed_at = if changed { now_ms } else { current.renamed_at };
             conn.execute(
-                "UPDATE labels SET name = ?1, color = ?2, updated_at = ?3 WHERE id = ?4",
-                params![new_name, new_color, now_ms, id_owned],
+                "UPDATE labels SET name = ?1, color = ?2, updated_at = ?3, renamed_at = ?5 WHERE id = ?4",
+                params![new_name, new_color, now_ms, id_owned, renamed_at],
             )
             .context("update label")?;
             Ok(Label {
@@ -130,6 +138,7 @@ impl LabelRepo {
                 color: new_color,
                 position: current.position,
                 updated_at: now_ms,
+                renamed_at,
             })
         })
     }
@@ -172,6 +181,46 @@ impl LabelRepo {
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct RemoteLabel {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    #[serde(default)]
+    pub renamed_at: i64,
+}
+
+/// The local label a pulled meeting's label stands for, created under its own id when there is none. `None` for a name no label can have.
+/// A later `renamed_at` than the local label's renames and recolors it. `created_at` is for a new label.
+pub(crate) fn resolve_remote_conn(
+    conn: &rusqlite::Connection,
+    l: &RemoteLabel,
+    created_at: i64,
+) -> Result<Option<String>> {
+    let Ok(name) = validate_name(&l.name) else {
+        return Ok(None);
+    };
+    let color = normalize_color(&l.color).ok();
+    let by_name = find_by_name(conn, &name)?;
+    if let Some(local) = find_by_id(conn, &l.id)? {
+        if l.renamed_at > local.renamed_at {
+            if let Some(other) = by_name.filter(|o| o.id != local.id) {
+                return Ok(Some(other.id));
+            }
+            conn.execute(
+                "UPDATE labels SET name = ?2, color = COALESCE(?3, color), updated_at = MAX(updated_at, ?4), renamed_at = ?4 WHERE id = ?1",
+                params![local.id, name, color, l.renamed_at],
+            )
+            .context("rename label from the cloud")?;
+        }
+        return Ok(Some(local.id));
+    }
+    if let Some(local) = by_name {
+        return Ok(Some(local.id));
+    }
+    insert_conn(conn, l.id.clone(), name, color, created_at, l.renamed_at).map(|l| Some(l.id))
+}
+
 /// Shared by [`LabelRepo::find_or_create`] and `MeetingRepo::import`, which runs it inside its own transaction.
 pub(crate) fn find_or_create_conn(
     conn: &rusqlite::Connection,
@@ -183,11 +232,27 @@ pub(crate) fn find_or_create_conn(
     if let Some(existing) = find_by_name(conn, &name)? {
         return Ok((existing, false));
     }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    Ok((
+        insert_conn(conn, Ulid::new().to_string(), name, color, now_ms, 0)?,
+        true,
+    ))
+}
+
+/// `color` is already normalized, and `None` picks one.
+fn insert_conn(
+    conn: &rusqlite::Connection,
+    id: String,
+    name: String,
+    color: Option<String>,
+    now_ms: i64,
+    renamed_at: i64,
+) -> Result<Label> {
     // Auto-color: first palette entry no existing label uses, so
     // adjacent labels stay visually distinct even after the user
     // recolors one; once every color is taken, cycle by count.
-    let color = match &color {
-        Some(c) => c.clone(),
+    let color = match color {
+        Some(c) => c,
         None => {
             let mut stmt = conn.prepare("SELECT color FROM labels")?;
             let used: Vec<String> = stmt
@@ -200,8 +265,6 @@ pub(crate) fn find_or_create_conn(
                 .unwrap_or_else(|| COLORS[used.len() % COLORS.len()].to_string())
         }
     };
-    let id = Ulid::new().to_string();
-    let now_ms = chrono::Utc::now().timestamp_millis();
     // Append at the end of the custom order rather than defaulting
     // to 0, so a freshly-created label doesn't jump to the front
     // of a list the user has already hand-ordered.
@@ -211,21 +274,19 @@ pub(crate) fn find_or_create_conn(
         |r| r.get(0),
     )?;
     conn.execute(
-        "INSERT INTO labels (id, name, color, created_at, position, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?4)",
-        params![id, name, color, now_ms, position],
+        "INSERT INTO labels (id, name, color, created_at, position, updated_at, renamed_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?4, ?6)",
+        params![id, name, color, now_ms, position, renamed_at],
     )
     .context("insert label")?;
-    Ok((
-        Label {
-            id,
-            name,
-            color,
-            position,
-            updated_at: now_ms,
-        },
-        true,
-    ))
+    Ok(Label {
+        id,
+        name,
+        color,
+        position,
+        updated_at: now_ms,
+        renamed_at,
+    })
 }
 
 /// Shared by `LabelRepo::set_for_meeting` and `MeetingRepo::patch` so one place rewrites a meeting's label set.
@@ -307,7 +368,7 @@ fn is_hex_color(s: &str) -> bool {
 
 fn find_by_name(conn: &rusqlite::Connection, name: &str) -> rusqlite::Result<Option<Label>> {
     conn.query_row(
-        "SELECT id, name, color, position, updated_at FROM labels WHERE name = ?1 COLLATE NOCASE",
+        "SELECT id, name, color, position, updated_at, renamed_at FROM labels WHERE name = ?1 COLLATE NOCASE",
         params![name],
         |r| {
             Ok(Label {
@@ -316,6 +377,7 @@ fn find_by_name(conn: &rusqlite::Connection, name: &str) -> rusqlite::Result<Opt
                 color: r.get(2)?,
                 position: r.get(3)?,
                 updated_at: r.get(4)?,
+                renamed_at: r.get(5)?,
             })
         },
     )
@@ -324,7 +386,7 @@ fn find_by_name(conn: &rusqlite::Connection, name: &str) -> rusqlite::Result<Opt
 
 fn find_by_id(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<Label>> {
     conn.query_row(
-        "SELECT id, name, color, position, updated_at FROM labels WHERE id = ?1",
+        "SELECT id, name, color, position, updated_at, renamed_at FROM labels WHERE id = ?1",
         params![id],
         |r| {
             Ok(Label {
@@ -333,6 +395,7 @@ fn find_by_id(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<
                 color: r.get(2)?,
                 position: r.get(3)?,
                 updated_at: r.get(4)?,
+                renamed_at: r.get(5)?,
             })
         },
     )

@@ -13,7 +13,7 @@ fn it_writes_atomic_yaml_markdown_with_dated_slug_filename() {
         title: "Q3 Pricing Sync",
         started_at_unix_ms: 1_782_655_800_000,
         ended_at_unix_ms: Some(1_782_658_800_000),
-        body_md: "- pricing\n- timeline\n",
+        body_md: "- pricing\n- timeline\n".into(),
     };
     let path = exporter.write(&m).unwrap();
 
@@ -51,10 +51,10 @@ fn it_overwrites_on_repeat_write_atomically() {
         title: "Sync",
         started_at_unix_ms: 1_782_655_800_000,
         ended_at_unix_ms: None,
-        body_md: "v1\n",
+        body_md: "v1\n".into(),
     };
     let p1 = exporter.write(&m).unwrap();
-    m.body_md = "v2\n";
+    m.body_md = "v2\n".into();
     let p2 = exporter.write(&m).unwrap();
     assert_eq!(p1, p2, "same path for same meeting (id+title+ts)");
     let body = fs::read_to_string(&p1).unwrap();
@@ -77,7 +77,7 @@ fn it_falls_back_to_untitled_for_empty_title() {
         title: "  ",
         started_at_unix_ms: 1_782_655_800_000,
         ended_at_unix_ms: None,
-        body_md: "",
+        body_md: "".into(),
     };
     let path = exporter.write(&m).unwrap();
     // An id shorter than 6 chars is used as-is, so the filename ends with -untitled-X.md.
@@ -100,7 +100,7 @@ fn meeting<'a>(id: &'a str, body: &'a str) -> me::Meeting<'a> {
         title: "Meeting Jun 2",
         started_at_unix_ms: 1_782_655_800_000,
         ended_at_unix_ms: None,
-        body_md: body,
+        body_md: body.into(),
     }
 }
 

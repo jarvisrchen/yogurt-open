@@ -104,11 +104,11 @@ export function ModelPicker({
           <span
             key={m.name}
             className={clsx(
-              "inline-flex gap-1.5",
+              "inline-flex max-w-full gap-1.5",
               isDownloading ? "flex-col items-start" : "items-center",
             )}
           >
-            <span className="inline-flex items-center gap-1.5">
+            <span className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-1">
             <button
               type="button"
               title={title}
@@ -159,6 +159,8 @@ export function ModelPicker({
                 {sizeLabel(m.size_mb)}
               </span>
             </button>
+            {/* The chips wrap under the pill as one group, so the trash stays beside its badge. */}
+            <span className="inline-flex items-center gap-1.5 empty:hidden">
             {m.name === recommended && (
               <span className="text-caption px-1.5 py-0.5 rounded bg-mtsoft text-matcha border border-matcha/40">
                 Recommended
@@ -229,6 +231,7 @@ export function ModelPicker({
                 </button>
               )
             ) : null}
+            </span>
             </span>
             {isDownloading && (
               <span

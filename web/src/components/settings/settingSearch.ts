@@ -9,7 +9,7 @@ const sectionAliases: Record<string, string> = {
   voice: "dictation",
   import: "granola api key meetings notes transcripts",
   about: "version updates release notes website homebrew",
-  cloud: "supabase vercel phone android connect",
+  cloud: "supabase vercel phone android connect two-way between macs pin",
   license: "pro activation purchase",
 };
 

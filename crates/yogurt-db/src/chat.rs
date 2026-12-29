@@ -5,7 +5,7 @@
 //! The frontend relies on this for streaming-bubble alignment.
 
 use anyhow::{Context, Result};
-use rusqlite::params;
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use ulid::Ulid;
@@ -88,19 +88,7 @@ impl crate::Db {
 
     /// Rows in `(created_at, id)` ASC order.
     pub fn list_chat_messages(&self, meeting_id: &str) -> Result<Vec<ChatMessage>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            r#"SELECT id, meeting_id, role, content, created_at
-                 FROM chat_messages
-                WHERE meeting_id = ?1
-                ORDER BY created_at ASC, id ASC"#,
-        )?;
-        let rows = stmt.query_map(params![meeting_id], row_to_message)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        self.with_conn(|conn| list_conn(conn, meeting_id))
     }
 
     pub fn get_chat_message(&self, id: &str) -> Result<Option<ChatMessage>> {
@@ -127,6 +115,17 @@ impl crate::Db {
         }
         Ok(())
     }
+}
+
+pub(crate) fn list_conn(conn: &Connection, meeting_id: &str) -> Result<Vec<ChatMessage>> {
+    let mut stmt = conn.prepare_cached(
+        r#"SELECT id, meeting_id, role, content, created_at
+             FROM chat_messages
+            WHERE meeting_id = ?1
+            ORDER BY created_at ASC, id ASC"#,
+    )?;
+    let rows = stmt.query_map(params![meeting_id], row_to_message)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {

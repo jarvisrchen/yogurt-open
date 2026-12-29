@@ -159,6 +159,9 @@ The interesting constraint: `cpal::Stream` is `!Send`, so the capture handle can
 That single fact shapes the whole recording path.
 
 `yogurt start` gives the main thread to AppKit, which Yogurt Voice's event tap and panel need, with no Dock icon.
+The event tap runs on its own thread, which asks macOS every 2 seconds whether the tap is still on and ends when it is not, and the voice task's next poll starts another.
+It asks with `CGEventTapIsEnabled` because the tap's Mach port belongs to yogurt and stays valid after the window server dies.
+A yogurt that outlives a window server crash sits in a login session that has ended, where the lookup of the new window server fails, so no new tap can be made and a re-exec would not help: the Voice status asks for a restart from a new terminal instead.
 The meeting bubble is a second non-activating panel on that thread: `yogurt-server`'s `bubble` task shows it while a meeting records and no page reports focus over `/ws`, and a click on it brings back the app that was in front when a page last had focus, through `NSRunningApplication` rather than a subprocess.
 The tokio runtime is built by hand and the server runs on its own `yogurt-server` thread, and the process exits when the server returns.
 `doctor` and `ctl` never start AppKit.
@@ -329,6 +332,7 @@ To inspect a live transcript by hand - tail what SQLite has stored, read the raw
 
 The hero flow.
 The browser sends the raw `notes_md` document; the server owns the transcript, the prompt, the merge, and both persistence targets.
+Enhance reads the `notes_md` it is sent and never saves it over an existing row, so the notes autosave is their only writer and the page saves them before it asks for an enhance.
 The post-meeting UI keeps `notes_md` and `enriched_md` in separate My notes and Enhanced tabs.
 Only My notes is editable (debounced autosave of `notes_md`); Enhanced is read-only and changes only through Re-enhance.
 Re-enhance always replaces `enriched_md` from the unchanged raw notes plus transcript and never uses the previous generated summary as input.
@@ -345,8 +349,8 @@ sequenceDiagram
     participant FS as ~/.yogurt/notes/
     participant WS as /ws/meetings/{id}
 
-    B->>B: flushNotes() (debounced 800 ms autosave, forced here)
     B->>E: POST /stop  (so persistence has flushed)
+    B->>B: flushNotes() (debounced 800 ms autosave, forced here; a failed save stops End)
     B->>E: POST /api/meetings/{id}/enhance<br/>{ notes_md, transcript_json: "[]", title }
 
     E->>DB: meeting in registry?  else SELECT + hydrate transient Meeting
@@ -375,7 +379,7 @@ sequenceDiagram
     N-->>E: MergedDoc: each block tagged User or AiGrey { transcript_ts_sec }
     E->>E: render::to_markdown -> sanitize (ammonia allowlist)
     par single spawn_blocking
-        E->>DB: UPSERT meetings (notes_md, transcript_json, enriched_md, enriched_doc_json)
+        E->>DB: UPSERT meetings (transcript_json, enriched_md, enriched_doc_json), notes_md only on a row it creates
         E->>FS: atomic write tmp + rename + fsync of <date>-<slug>-<id6>.md (id6 = last 6 alphanumeric id chars)
     end
     E->>WS: enhance_progress { phase: "done" }
@@ -665,10 +669,10 @@ The MODEL field itself is gated behind proof the CLI actually connects: a freshl
 
 Mechanics:
 
-- Each call is a fresh process; there is no session to resume, so the full message history is flattened into one prompt argument the same way `OpenAiCompatClient` re-sends the full history over HTTP - `-p <prompt>` for claude/cursor-agent/copilot/agy, a trailing positional after every flag for `opencode run` and `codex exec`.
+- Each call is a fresh process; there is no session to resume, so the full message history is flattened into one prompt the same way `OpenAiCompatClient` re-sends the full history over HTTP - piped on stdin for `claude -p` and `codex exec -` so long transcripts never hit macOS `ARG_MAX` or show up in process listings, `-p <prompt>` for cursor-agent/copilot/agy, and a trailing positional after every flag for `opencode run`.
 - Meeting-transcript text is untrusted - it is whatever the other party on the call said - and it reaches the CLI as plain prompt text, not through a reviewed tool-use loop.
-  `claude` runs with `--output-format stream-json --verbose --include-partial-messages --restricted --tools "" --strict-mcp-config --disable-slash-commands --no-session-persistence --system-prompt <short constant> --effort low` (plus `--model <alias>` when `cli_model` is set) and a throwaway scratch `cwd` so a transcript that reads like an instruction can't do anything but produce text.
-  `--tools ""` removes every built-in tool from the model's schema, `--no-session-persistence` keeps meeting transcripts off disk, and the constant `--system-prompt` replaces Claude Code's ~11k-token coding-agent prompt.
+  `claude` runs with `-p --output-format stream-json --verbose --include-partial-messages --restricted --safe-mode --tools "" --strict-mcp-config --disable-slash-commands --no-session-persistence --system-prompt <short constant> --settings '{"alwaysThinkingEnabled":false}' --effort low` (plus `--model <alias>` when `cli_model` is set), env overrides disabling auto-update, telemetry, and extended thinking, and a throwaway scratch `cwd` so a transcript that reads like an instruction can't do anything but produce text.
+  `--safe-mode` skips `~/.claude/CLAUDE.md`, plugins, hooks, and skills while keeping OAuth auth working, `--tools ""` removes every built-in tool from the model's schema, `--no-session-persistence` keeps meeting transcripts off disk, and the constant `--system-prompt` replaces Claude Code's ~11k-token coding-agent prompt while keeping all meeting content on stdin.
   `cursor-agent` runs with `--trust --sandbox enabled` (plus `--model` when set) - `--trust` clears the "Workspace Trust Required" wall the CLI otherwise throws up for a fresh scratch `cwd`, and `--sandbox enabled` keeps command execution contained; deliberately not `--yolo`/`--force` (cursor-agent's broad auto-approve-commands flag), same reasoning as never passing `--dangerously-skip-permissions` to `claude`.
   All six programs' exact flag sets are verified against live binaries.
 
@@ -807,7 +811,7 @@ Notes on the storage layout, since it surprises people reading the code:
 - **API keys are never in SQLite and never in a response body.** The providers table holds `base_url`, model, and active flag; the secret lives in `~/.yogurt/keys.json` keyed by the provider's ULID (or `stt-deepgram` for the STT singleton). Responses return a masked suffix only.
 - **The key file is read at boot and held in memory.** `FileKeyStore::open` (`yogurt-db/src/keys.rs`) parses `keys.json` at boot into a map behind an `RwLock`; every `get` is a map lookup, so key reads happen inline in request handlers with no `spawn_blocking` and no timeouts. Every `set`/`delete` re-reads the file, applies its one change, and rewrites the whole file through a same-directory temp file with mode 0600 and an atomic rename, so a crash mid-write can never truncate it and a second process sharing the file keeps its entries. The in-memory map is updated only after the write lands. The file is created on the first write, not at boot.
 - **Tests never touch the real key file.** `YOGURT_MEMORY_KEYSTORE=1` (set by `just test` and CI) makes `AppState::production` use `MemoryKeyStore` instead; everything else behind the `ApiKeyStore` trait is identical.
-- **`keys.json` also holds the Yogurt Cloud connection** as one `yogurt-cloud` account, and `meetings.cloud_hash` (V014) is the only cloud column in SQLite.
+- **`keys.json` also holds the Yogurt Cloud connection** as one `yogurt-cloud` account, and SQLite holds only sync state: `cloud_hash`, `cloud_device`, and `cloud_seq` on `meetings`, the `cloud_deleted` tombstones, and the `cloud.*` settings.
 - **`keys.json` also holds the Granola import key** as one `import-granola` account. `granola_import.rs` in `yogurt-server` is the only code that talks to Granola. It sends the key and read requests, only when the user saves or tests a key, previews, or starts an import, and the import job writes each note with `MeetingRepo::import` (V015 adds `meetings.source`, `source_id`, and `source_json`). A meeting is imported once, and a later run skips it.
 - **Markdown files are an export, not the source of truth.** SQLite is authoritative; the `.md` file exists so the user's notes are portable and greppable outside the app.
 
@@ -823,7 +827,7 @@ graph LR
     subgraph Opt["Leaves only on explicit opt-in"]
         AU["audio -> Deepgram (cloud STT, and a phone recording unless Local is picked)"]
         TR["notes + transcript -> the configured LLM provider (enhance, chat)"]
-        CL["notes + transcript + chat -> the user's own Yogurt Cloud (push)"]
+        CL["notes + transcript + chat -> the user's own Yogurt Cloud (push), and down to their Macs that have sync on"]
         GRN["API key + read requests only -> Granola (import)"]
     end
     subgraph Never["Never sent anywhere"]
@@ -956,19 +960,33 @@ Local mic and system each get their own segmenter, and every decode runs on `spa
 
 | Part of the prompt | Approx tokens |
 |---|---|
-| `enhance.md` instructions, plus the note-format block (LLM-9): fixed when a template is forced, or all seven formats when auto-detecting | ~650, roughly +400 more in auto mode |
+| `enhance.md` instructions, plus the note-format block (LLM-9): fixed when a template is forced, or all seven formats when auto-detecting | ~1,300, roughly +400 more in auto mode |
 | User's sparse notes | 100 to 400 |
-| `transcript_json` (see below) | ~24,000 |
-| Output (the merged document) | 400 to 1,200 |
+| Compacted transcript (see below) | ~10,000 to 12,000 |
+| Output (plain markdown before local span wrapping) | 300 to 900 |
 
-The transcript is the whole cost. It goes to the model as raw JSON, not prose, so every segment carries `{"ts_ms":3600000,"channel":"them","text":"..."}` scaffolding.
-At ~700 utterances per hour that JSON punctuation alone is roughly 14k tokens on top of ~10k tokens of actual words.
-The model needs `ts_ms` to emit the `data-ts` timestamps that make click-to-transcript work, so this is a real tradeoff, not waste, but it is where the tokens are.
+`render_enhance` compacts `transcript_json` into `[mm:ss] speaker: text` lines on a call and coalesces consecutive same-speaker turns within 10 seconds before sending it to the model, cutting JSON scaffolding and repeated speaker headers by more than half on long sessions.
+The model outputs plain markdown without HTML span tags, and `yogurt-notes` wraps AI blocks and attaches click-to-transcript timestamps locally via an inverted word index over the full stored `transcript_json`.
+Notes have two levels: headline bullets, about one per 350 spoken words and between 5 and 20 in all, and detail bullets nested one level under them, which that number does not count.
+The Enhanced tab folds AI-written details behind a chevron with editor decorations (`web/src/editor/foldDetails.ts`), so the stored markdown, copies and exports always hold every bullet.
+The phone shows the details open.
+A detail list that holds any of the user's own words starts open.
+The merge keeps every typed line even when the model does not: a restyled line gets its typed text and formatting back, and a dropped one returns beside the line it was typed next to.
+A line counts as woven into an AI bullet only when that bullet carries every word of it but articles and the like, and adds no "not".
+Every `<` in the stored markdown but our own spans is an entity, inside code too, so nothing in it can run as HTML, and `web/src/editor/html.ts` decodes code for display.
+Code in the model's reply becomes plain grey lines, since a code block cannot show whose it is.
+When one microphone heard the whole meeting, which is how a meeting in a room is recorded, `me` and `them` do not say who spoke.
+`yogurt_prompts::one_microphone` spots this when all of it is `them` (the phone) or under 5% of it is (the Mac, whose silent channel often holds a stray word or two).
+A quiet `me` beside a loud `them` stays a call, and so does an import that names its speakers in the text.
+The transcript then goes out as `[mm:ss] text`, the prompt says the speaker is unknown and asks for a task with no owner unless the words name one, and any `Me:` or `Them:` label in the reply is dropped.
+Asking the model to work out who is speaking first gave more wrong owners in testing, because it repeated a wrong guess through the whole document.
+On a call, a line the model labels `Them:` says `Other person:` instead.
+A reply the provider cuts off at its output limit (`finish_reason: length`) fails the enhance and saves nothing.
 
 | Provider (preset) | In / Out per 1M | Cost of one 1 h enhance |
 |---|---|---|
-| MiniMax-M3 (your `.env.local`) | $0.30 / $1.20 | **~$0.009** |
-| gpt-4o-mini | $0.15 / $0.60 | **~$0.004** |
+| MiniMax-M3 (your `.env.local`) | $0.30 / $1.20 | **~$0.004** |
+| gpt-4o-mini | $0.15 / $0.60 | **~$0.002** |
 | Ollama / LM Studio | free | **$0** |
 
 **Chat** is the line item to watch, because every message re-sends the entire transcript plus the entire prior conversation:

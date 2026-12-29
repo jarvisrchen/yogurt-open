@@ -9,7 +9,7 @@ import { MicMuteToggle } from "../components/MicMuteToggle";
 import { BubbleToggle } from "../components/BubbleToggle";
 import { RefreshDevicesButton } from "../components/RefreshDevicesButton";
 import { PauseToggle } from "../components/PauseToggle";
-import { buttonClassName } from "../components/Button";
+import { Button, buttonClassName } from "../components/Button";
 import { CopyUrlButton } from "../components/CopyUrlButton";
 import { SilenceStopBanner } from "../components/SilenceStopBanner";
 import { MeetingLabels } from "../components/labels/MeetingLabels";
@@ -24,6 +24,7 @@ import {
   meetingsApi,
   useActiveRecording,
   useMeeting,
+  type Meeting as MeetingRecord,
 } from "../lib/api/meetings";
 import { useSettings } from "../lib/api/settings";
 import { useLibraryBack } from "../components/library/libraryReturn";
@@ -35,6 +36,8 @@ import {
   type TranscriptEvent,
 } from "../lib/ws";
 import { Slot, slots } from "../slots";
+import { HttpError } from "../lib/httpError";
+import { DELETED_ELSEWHERE, usePulledMeeting } from "../lib/pulledMeeting";
 
 const LINE = "var(--color-line)";
 const STRAW_SOFT = "var(--color-strsoft)";
@@ -52,7 +55,13 @@ interface ServerError {
   error?: string;
 }
 
+/** Keyed, so nothing of one meeting is shown in or saved to the next. */
 export function Meeting() {
+  const { id } = useParams<{ id: string }>();
+  return <MeetingPage key={id} />;
+}
+
+function MeetingPage() {
   const params = useParams<{ id: string }>();
   const location = useLocation();
   const navigate = useNavigate();
@@ -67,22 +76,15 @@ export function Meeting() {
   // and a direct visit sat on an empty "New meeting" page forever.
   const routeId =
     params.id ?? (location.pathname === "/meeting/new" ? "new" : null);
-  const [meetingId, setMeetingId] = useState<string | null>(
-    routeId && routeId !== "new" ? routeId : null,
-  );
+  const meetingId = routeId === "new" ? null : routeId;
   const [recording, setRecording] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [errorIsStartFailure, setErrorIsStartFailure] = useState(false);
   const [token, setToken] = useState<string | null>(null);
   const [enhancing, setEnhancing] = useState(false);
   const [notesMd, setNotesMd] = useState<string>("");
-  // Populated exactly once (task NOTES-02 hydration) when `useMeeting`
-  // resolves a non-empty `notes_md` — fed into YogurtEditor's
-  // `enrichedMarkdown` prop, which swaps editor content WITHOUT firing
-  // onChange (so it never re-triggers autosave with its own value).
-  const [hydratedNotesMd, setHydratedNotesMd] = useState<string | undefined>(
-    undefined,
-  );
+  // A swap through `enrichedMarkdown` does not fire onChange, so it never triggers autosave.
+  const [hydratedNotes, setHydratedNotes] = useState<{ md?: string; revision: number }>({ revision: 0 });
 
   const sttError = useSttError(meetingId, token);
 
@@ -91,11 +93,7 @@ export function Meeting() {
     setErrorIsStartFailure(isStartFailure);
   }
 
-  // Hydration source for title + previously-saved notes. Also doubles as
-  // the "has the server round-trip for this meeting settled at least
-  // once" gate for autosave below — without it, autosave could fire
-  // before hydration and PATCH an empty notes_md over real saved content
-  // (see the `hydrationSettled` effect further down).
+  // Until this row has loaded, anything typed or saved here would replace notes the page never showed.
   const meetingQuery = useMeeting(meetingId ?? undefined);
   const meetingRow = meetingQuery.data;
   const queryClient = useQueryClient();
@@ -111,7 +109,9 @@ export function Meeting() {
   // Read at End, so the post page can reopen the dock on Recap.
   const dockOpenRef = useRef(false);
   const dockViewRef = useRef<DockView>("transcript");
-  const hydrationSettled = meetingRow !== undefined || meetingQuery.isError;
+  const notesLoaded = meetingRow !== undefined;
+  // Unlike `isError`, the count holds through a retry, so the message does not blink.
+  const loadFailed = !notesLoaded && meetingQuery.errorUpdateCount > 0;
 
   // Live-dock-loses-history-on-remount fix: parse the meeting row's
   // persisted `transcript_json` the same way MeetingPost's static dock
@@ -191,43 +191,63 @@ export function Meeting() {
   notesMdRef.current = notesMd;
   const lastSavedNotesRef = useRef<string>("");
 
-  const hydratedNotesRef = useRef(false);
+  // A row can be older than what was typed and saved here, so it fills the editor only until the first keystroke.
+  const notesEditedRef = useRef(false);
   useEffect(() => {
-    if (hydratedNotesRef.current) return;
-    if (meetingRow?.notes_md) {
-      hydratedNotesRef.current = true;
-      setHydratedNotesMd(meetingRow.notes_md);
-      // Sync the tracked-markdown state too — YogurtEditor's
-      // `enrichedMarkdown` swap intentionally does NOT fire onChange, so
-      // without this a user who hits End meeting before typing anything
-      // would send an empty notes_md, clobbering their hydrated notes.
-      setNotesMd(meetingRow.notes_md);
-      lastSavedNotesRef.current = meetingRow.notes_md;
-    }
+    if (notesEditedRef.current || !meetingRow) return;
+    const notes = meetingRow.notes_md ?? "";
+    if (notes === lastSavedNotesRef.current) return;
+    setHydratedNotes((was) => ({ md: notes, revision: was.revision + 1 }));
+    // That swap skips onChange, and End meeting or an unmount before the next render would otherwise save empty notes.
+    notesMdRef.current = notes;
+    setNotesMd(notes);
+    lastSavedNotesRef.current = notes;
   }, [meetingRow]);
+  const handleNotesChange = useCallback((markdown: string) => {
+    notesEditedRef.current = true;
+    notesMdRef.current = markdown;
+    setNotesMd(markdown);
+  }, []);
+
+  const [deletedElsewhere, setDeletedElsewhere] = useState(false);
+  usePulledMeeting(meetingId, (change) => {
+    if (change !== "unknown") setDeletedElsewhere(change === "deleted");
+    else
+      void meetingQuery.refetch().then(({ error, isSuccess, isFetching }) => {
+        if (error instanceof HttpError && error.status === 404) setDeletedElsewhere(true);
+        // Still fetching means a newer change took over.
+        else if (isSuccess && !isFetching) setDeletedElsewhere(false);
+      });
+    // Everything typed here is saved, so the refetched row may fill the editor again.
+    if (notesMdRef.current === lastSavedNotesRef.current) notesEditedRef.current = false;
+  });
 
   const flushNotes = useCallback(async () => {
     const id = meetingIdRef.current;
-    if (!id) return;
+    if (!id) return true;
     const md = notesMdRef.current;
-    if (md === lastSavedNotesRef.current) return;
-    lastSavedNotesRef.current = md;
+    if (md === lastSavedNotesRef.current) return true;
     try {
       await meetingsApi.patch(id, { notes_md: md });
+      lastSavedNotesRef.current = md;
+      // A quick return to this meeting fills the editor from the cached row.
+      queryClient.setQueryData<MeetingRecord>(meetingKey(id), (row) => row && { ...row, notes_md: md });
+      return true;
     } catch {
       // Best-effort — a later autosave tick or the End-meeting flush
       // retries. Notes still live in the editor either way; nothing is
       // silently lost, just not yet durable server-side.
+      return false;
     }
-  }, []);
+  }, [queryClient]);
 
   useEffect(() => {
-    if (!meetingId || !hydrationSettled) return;
+    if (!meetingId || !notesLoaded) return;
     const t = setTimeout(() => {
       void flushNotes();
     }, 800);
     return () => clearTimeout(t);
-  }, [notesMd, meetingId, hydrationSettled, flushNotes]);
+  }, [notesMd, meetingId, notesLoaded, flushNotes]);
 
   useEffect(() => {
     return () => {
@@ -271,8 +291,8 @@ export function Meeting() {
     };
   }, []);
 
-  async function startRecording(idOverride?: string) {
-    const id = idOverride ?? meetingId;
+  async function startRecording() {
+    const id = meetingId;
     if (!id) return;
     setErrorMessage(null);
     try {
@@ -334,10 +354,8 @@ export function Meeting() {
   }
 
   // /meeting/new bootstrap: as soon as we have a token, POST /api/meetings,
-  // replace-navigate to /meeting/:id, and auto-start recording (task
-  // NOTES-01 — "+ New meeting" means one click, not create-then-hunt-for-
-  // Start). Replace (not push) so the back button doesn't return to the
-  // bootstrap URL.
+  // then replace-navigate to /meeting/:id, which starts the recording.
+  // Replace (not push) so the back button doesn't return to the bootstrap URL.
   useEffect(() => {
     if (routeId !== "new") return;
     if (!token) return;
@@ -356,12 +374,7 @@ export function Meeting() {
         }
         const json = (await res.json()) as MeetingCreatedResponse;
         if (!cancelled) {
-          setMeetingId(json.id);
-          navigate(`/meeting/${json.id}`, { replace: true });
-          if (!autoStartedRef.current) {
-            autoStartedRef.current = true;
-            void startRecording(json.id);
-          }
+          navigate(`/meeting/${json.id}`, { replace: true, state: { autoStart: true } });
         }
       } catch (e) {
         if (!cancelled) {
@@ -377,12 +390,6 @@ export function Meeting() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [routeId, token, navigate]);
 
-  useEffect(() => {
-    if (routeId && routeId !== "new") {
-      setMeetingId(routeId);
-    }
-  }, [routeId]);
-
   // Task NOTES-01, the actual production path: the Library sidebar's
   // "+ New meeting" button (and its ⌘N twin) already POST /api/meetings
   // themselves via `useCreateMeeting`, then `navigate(/meeting/:id)`
@@ -393,8 +400,9 @@ export function Meeting() {
   // `{ state: { autoStart: true } }` through that navigation so this
   // effect knows to fire /start immediately, same one-click-and-
   // recording contract, same `autoStartedRef` StrictMode guard.
-  const autoStartRequested =
-    (location.state as { autoStart?: boolean } | null)?.autoStart === true;
+  const [autoStartRequested] = useState(
+    (location.state as { autoStart?: boolean } | null)?.autoStart === true,
+  );
   const arriving = useTransitionTouches("/meeting/:id");
   const recordMorph = arriving && autoStartRequested ? { viewTransitionName: "record-control" } : undefined;
   useEffect(() => {
@@ -402,12 +410,14 @@ export function Meeting() {
     if (!meetingId || !token) return;
     if (autoStartedRef.current) return;
     autoStartedRef.current = true;
-    void startRecording(meetingId);
+    // The history entry keeps its state through a reload and Back, which must not record again.
+    navigate(".", { replace: true, state: null });
+    void startRecording();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoStartRequested, meetingId, token]);
 
-  // End meeting: flush notes, stop any active recording (so the server's
-  // transcript accumulator has flushed before enhance reads it), then
+  // End meeting: stop any active recording (so the server's transcript
+  // accumulator has flushed before enhance reads it), flush notes, then
   // navigate straight to the post-meeting view with the raw notes carried
   // in router state under `autoEnhance` - MeetingPost fires the enhance
   // POST itself (task 2, "start streaming immediately on End meeting") so
@@ -418,7 +428,6 @@ export function Meeting() {
     setErrorMessage(null);
     setEnhancing(true);
     try {
-      await flushNotes();
       // A failed stop stays here with its error: the post page would bounce
       // straight back while the recording is still active. Once the server has
       // already ended it there is nothing to stop, and after a server restart
@@ -427,9 +436,16 @@ export function Meeting() {
         setEnhancing(false);
         return;
       }
+      // Enhance never saves notes over the row, so text that did not save here would be gone after End.
+      if (!(await flushNotes())) {
+        setErrorMessage("Your notes did not save. Try End meeting again.");
+        setEnhancing(false);
+        return;
+      }
       navigate(`/meeting/${meetingId}/post`, {
         state: {
-          autoEnhance: { notes_md: notesMd, title: meetingRow?.title },
+          // Enhance works from the notes it is given, so unloaded ones wait for the post page's own button.
+          autoEnhance: meetingRow && { notes_md: notesMd, title: meetingRow.title },
           dockRecap: !recapInMain && dockOpenRef.current && dockViewRef.current === "recap",
         },
       });
@@ -575,6 +591,32 @@ export function Meeting() {
             />
           )}
 
+        {deletedElsewhere && (
+          <div role="alert" className="rounded-card border border-straw bg-strsoft px-4 py-3 text-ui text-straw">
+            {DELETED_ELSEWHERE}
+          </div>
+        )}
+
+        {loadFailed && !deletedElsewhere && (
+          <div
+            role="alert"
+            className="rounded-card border border-straw bg-strsoft px-4 py-3 text-ui text-straw flex items-center justify-between gap-3"
+          >
+            <span>
+              Could not load the notes, so you cannot edit them yet.
+              {recording && !paused && " The recording continues."}
+            </span>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={meetingQuery.isFetching}
+              onClick={() => void meetingQuery.refetch()}
+            >
+              Retry
+            </Button>
+          </div>
+        )}
+
         {error && (
           <div
             role="alert"
@@ -637,9 +679,11 @@ export function Meeting() {
         >
           <YogurtEditor
             initialMarkdown=""
-            enrichedMarkdown={hydratedNotesMd}
+            enrichedMarkdown={hydratedNotes.md}
+            enrichedRevision={hydratedNotes.revision}
             placeholder={NOTES_PLACEHOLDER}
-            onChange={setNotesMd}
+            editable={notesLoaded && !deletedElsewhere}
+            onChange={handleNotesChange}
           />
         </section>
       </main>

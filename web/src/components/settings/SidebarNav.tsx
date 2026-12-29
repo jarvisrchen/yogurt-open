@@ -3,7 +3,7 @@ import { Link, useLocation } from "react-router";
 import { ArrowLeft, Search, X } from "lucide-react";
 import type { SettingsView } from "../../lib/api/settings";
 import { searchSettings } from "./settingSearch";
-import { fieldClassName } from "../field";
+import { fieldClassName, NO_PASSWORD_MANAGER } from "../field";
 import { Pill } from "../Pill";
 import { NewPill } from "./NewPill";
 import { useLibraryBack } from "../library/libraryReturn";
@@ -128,6 +128,7 @@ export function SidebarNav({ active, onChange, settings }: Props) {
             aria-activedescendant={selected}
             placeholder="Search settings"
             autoComplete="off"
+            {...NO_PASSWORD_MANAGER}
             disabled={!providers}
             className={fieldClassName("sm", "w-full pl-7! pr-7! placeholder:text-mut!")}
             value={query}

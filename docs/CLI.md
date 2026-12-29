@@ -44,7 +44,7 @@ yogurt ctl meeting enhance <id|url|last>
 yogurt ctl meeting keep new|previous <id|url|last>  # after a re-enhance, keep its notes or put back the ones it replaced
 yogurt ctl meeting mute on|off [<id|url|last>]     # pauses/resumes the mic; bare form targets whatever is recording
 yogurt ctl meeting pause on|off [<id|url|last>]    # pauses/resumes the whole recording; bare form targets whatever is recording
-yogurt ctl meeting search <query> [--limit N]      # full-text: title, notes, transcript
+yogurt ctl meeting search <query> [--limit N]      # full-text: title, notes, transcript; every word in any order, or a "quoted phrase"
 yogurt ctl meeting delete <id|url|last> [--dry-run] [--yes]
 yogurt ctl detect [dismiss]                        # what meeting detection currently sees
 yogurt ctl windows                                 # on-screen windows + each one's match verdict - no server needed
@@ -52,7 +52,7 @@ yogurt ctl settings get
 yogurt ctl settings set k=v [k2=v2 ...] [--dry-run]
 yogurt ctl provider list|activate <name>|test [<name>]
 yogurt ctl models list|download <name> [--wait]|delete <name> [--dry-run]
-yogurt ctl cloud status|push                       # Yogurt Cloud: connected or not, meetings not pushed, push now
+yogurt ctl cloud status|push                       # Yogurt Cloud: connected or not, whether this Mac syncs with others and how many do, meetings not pushed, push now
 yogurt ctl ws [<id|url|last>] [--types a,b] [--count N]   # one JSON frame per line, until Ctrl-C or --count
 ```
 

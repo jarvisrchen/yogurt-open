@@ -22,6 +22,8 @@ export interface ReEnhanceButtonProps {
   template?: string;
   /** When set, the first click asks this before enhancing. */
   confirmMessage?: string;
+  /** Resolves false when the notes could not be saved. An enhance never saves the notes it is sent, so it must not start then. */
+  saveNotes?: () => Promise<boolean>;
   onEnhanced: (response: EnhanceResponse) => void;
   /** Called with `true` on click, `false` when the POST resolves/throws. */
   onEnhancing?: (busy: boolean) => void;
@@ -38,6 +40,7 @@ export function ReEnhanceButton(props: ReEnhanceButtonProps) {
     endedAtUnixMs,
     template,
     confirmMessage,
+    saveNotes,
     onEnhanced,
     onEnhancing,
     onError,
@@ -64,6 +67,7 @@ export function ReEnhanceButton(props: ReEnhanceButtonProps) {
     setBusy(true);
     onEnhancing?.(true);
     try {
+      if (saveNotes && !(await saveNotes())) throw new Error("Your notes did not save. Try Re-enhance again.");
       const body: EnhanceRequestBody = {
         notes_md: notesMd,
         transcript_json: transcriptJson,

@@ -94,6 +94,7 @@ pub async fn enhance(
         }
     };
 
+    let _enhancing = meeting.enhancing.clone();
     let user_notes = req.notes_md.clone();
 
     let pro = {
@@ -128,6 +129,12 @@ pub async fn enhance(
         _ => req.transcript_json.clone(),
     };
 
+    // A transcript the request did not change stays as it is at the end, so a sync that brings another Mac's edit meanwhile keeps it.
+    let segments = |t: &str| serde_json::from_str::<serde_json::Value>(t).ok();
+    let same_transcript = stored
+        .as_ref()
+        .is_some_and(|m| segments(&m.transcript_json) == segments(&transcript_json));
+
     if yogurt_notes::enhance::too_short(&user_notes, &transcript_json) {
         // Drop the stub row from an accidental start/stop, but never a meeting
         // that already has an enriched body.
@@ -138,9 +145,12 @@ pub async fn enhance(
             let Some(m) = repo.get(&id)? else {
                 return Ok(false);
             };
-            if m.enriched_md
-                .as_deref()
-                .is_some_and(|e| !e.trim().is_empty())
+            // The page can be older than the row, when a sync just brought another Mac's notes.
+            let has_text = !yogurt_notes::enhance::too_short(&m.notes_md, &m.transcript_json);
+            if has_text
+                || m.enriched_md
+                    .as_deref()
+                    .is_some_and(|e| !e.trim().is_empty())
             {
                 return Ok(false);
             }
@@ -150,7 +160,7 @@ pub async fn enhance(
                     title: &m.title,
                     started_at_unix_ms: m.started_at,
                     ended_at_unix_ms: m.ended_at,
-                    body_md: &m.notes_md,
+                    body_md: m.notes_md.as_str().into(),
                 };
                 if let Err(e) = exporter.remove(&view) {
                     tracing::warn!(?e, "too-short: could not remove markdown file");
@@ -177,27 +187,15 @@ pub async fn enhance(
         }));
     }
 
+    // Stop any queued or in-flight live recap update before spawning Enhance's own LLM call.
+    state.pro.meeting_enhancing(&meeting);
+
     // Only a title yogurt picked gets suggestions: never an import's, one the user typed, or after a dismiss.
     let suggest_titles = stored.as_ref().is_some_and(|m| {
         m.source.is_none()
             && m.title_suggestions.as_ref().is_none_or(|s| !s.is_empty())
             && yogurt_db::meetings::is_default_title(&m.title)
     });
-
-    let user_prompt = state
-        .prompts
-        .render_enhance(&EnhanceCtx {
-            notes: &user_notes,
-            transcript: &transcript_json,
-            template: forced_template,
-            suggest_titles,
-        })
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("prompt render: {e}"),
-            )
-        })?;
 
     // `send` errs only when no WS is subscribed, which is fine.
     let _ = meeting
@@ -229,11 +227,33 @@ pub async fn enhance(
                 return Err((StatusCode::BAD_GATEWAY, e.to_string()));
             }
         };
+
+    let enhance_ctx = EnhanceCtx {
+        notes: &user_notes,
+        transcript: &transcript_json,
+        template: forced_template,
+        suggest_titles,
+    };
+    let llm_model = llm.model_name();
+    // Preserve raw segment boundaries for the deterministic mock fallback, which emits 8 words per segment.
+    let rendered = if llm_model == crate::llm_mock::MODEL_NAME {
+        state.prompts.render_enhance_raw(&enhance_ctx)
+    } else {
+        state.prompts.render_enhance(&enhance_ctx)
+    };
+    let user_prompt = rendered.map_err(|e| {
+        let msg = format!("prompt render: {e}");
+        let _ = meeting.events_tx.send(serde_json::json!({
+            "type": "enhance_progress",
+            "phase": "error",
+            "message": format!("Enhance failed: {msg}")
+        }));
+        (StatusCode::INTERNAL_SERVER_ERROR, msg)
+    })?;
     let chat_req = ChatRequest {
         messages: vec![ChatMessage::user(user_prompt.clone())],
         stream: true,
     };
-    let llm_model = llm.model_name();
     let llm_timeout = llm.response_timeout();
     let llm_started = Instant::now();
 
@@ -323,6 +343,26 @@ pub async fn enhance(
             }
         }
 
+        // Half a document must not replace the notes.
+        if chunk.truncated {
+            tracing::error!(
+                event = "enhance_llm_reply_truncated",
+                meeting_id = %meeting_id,
+                model = %llm_model,
+                "enhance LLM stopped at its output limit"
+            );
+            let _ = meeting.events_tx.send(serde_json::json!({
+                "type": "enhance_progress",
+                "phase": "error",
+                "message": format!(
+                    "{llm_model} hit its output limit before finishing, so nothing was saved - try a different model in Settings"
+                )
+            }));
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("llm {llm_model} stopped at its output limit"),
+            ));
+        }
         if chunk.done {
             break;
         }
@@ -340,13 +380,34 @@ pub async fn enhance(
         }));
     }
 
-    let enhanced = match yogurt_notes::enhance::finish(
-        &user_notes,
-        &transcript_json,
-        &llm_output,
-        forced_template,
-    ) {
-        Ok(e) => e,
+    // Markdown parse, diff/weave, timestamp lookup, sanitization, and JSON serialization are CPU-bound;
+    // keep them off the tokio worker on long meetings.
+    let finished = {
+        let user_notes_for_merge = user_notes.clone();
+        let transcript_for_merge = transcript_json.clone();
+        let llm_output_for_merge = llm_output;
+        tokio::task::spawn_blocking(move || {
+            let enhanced = yogurt_notes::enhance::finish(
+                &user_notes_for_merge,
+                &transcript_for_merge,
+                &llm_output_for_merge,
+                forced_template,
+            )?;
+            let doc_json = serde_json::to_string(&enhanced.doc)
+                .map_err(|e| EnhanceError::Merge(anyhow::anyhow!("serialize merged doc: {e}")))?;
+            Ok::<_, EnhanceError>((enhanced, doc_json))
+        })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("enhance merge join: {e}"),
+            )
+        })?
+    };
+
+    let (enhanced, enriched_doc_json) = match finished {
+        Ok(pair) => pair,
         Err(EnhanceError::EmptyReply) => {
             tracing::error!(
                 event = "enhance_llm_empty_reply",
@@ -396,19 +457,13 @@ pub async fn enhance(
     }
     let template = enhanced.template;
     let titles = enhanced.titles;
-    let merged = enhanced.doc;
     let enriched_md = enhanced.enriched_md;
-    let enriched_doc_json = serde_json::to_string(&merged).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("serialize merged doc: {e}"),
-        )
-    })?;
 
     // rusqlite and the markdown exporter's fs writes are synchronous, so run them
     // on the blocking pool to keep the tokio worker free.
     // A rename that lands while the model runs wins over the title this request started with.
     let title_at_start = stored.map(|m| m.title);
+    let title_before = title_at_start.clone();
     let title = req
         .title
         .clone()
@@ -446,6 +501,8 @@ pub async fn enhance(
                 let conn = writer
                     .lock()
                     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db lock: {e}")))?;
+                // The notes go in only on a row this creates. The request's copy can be older than one saved
+                // since, as from a reloaded page or an edit made while the model ran.
                 conn.execute(
                     r#"
                     INSERT INTO meetings
@@ -456,8 +513,8 @@ pub async fn enhance(
                         title             = CASE WHEN meetings.title IS ?9
                                                  THEN excluded.title ELSE meetings.title END,
                         ended_at          = COALESCE(excluded.ended_at, meetings.ended_at),
-                        notes_md          = excluded.notes_md,
-                        transcript_json   = excluded.transcript_json,
+                        transcript_json   = CASE WHEN ?10 THEN meetings.transcript_json
+                                                 ELSE excluded.transcript_json END,
                         enriched_md       = excluded.enriched_md,
                         enriched_doc_json = excluded.enriched_doc_json
                     "#,
@@ -471,6 +528,7 @@ pub async fn enhance(
                         enriched_md_for_blocking,
                         enriched_doc_json_for_blocking,
                         title_at_start,
+                        same_transcript,
                     ],
                 )
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db upsert: {e}")))?;
@@ -489,7 +547,7 @@ pub async fn enhance(
                     title: &title_for_blocking,
                     started_at_unix_ms,
                     ended_at_unix_ms,
-                    body_md: &enriched_md_for_blocking,
+                    body_md: yogurt_notes::render::code_as_typed(&enriched_md_for_blocking).into(),
                 })
                 .map(|path| (path, title_for_blocking.clone()))
                 .map_err(|e| {
@@ -540,6 +598,7 @@ pub async fn enhance(
     // post-enhance state there. Creates the row if the Library never saw it.
     {
         let id = meeting_id_str.clone();
+        let same_title = title_before.as_ref() == Some(&title);
         let title = title.clone();
         let notes_md = user_notes.clone();
         let transcript_json = transcript_json.clone();
@@ -552,7 +611,8 @@ pub async fn enhance(
         let ended_at_patch = req.ended_at_unix_ms.map(Some);
         let state2 = state.clone();
         let mirror_result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            if state2.meeting_repo.get(&id)?.is_none() {
+            let gone = state2.meeting_repo.get(&id)?.is_none();
+            if gone {
                 state2.meeting_repo.create(yogurt_db::NewMeeting {
                     title: title.clone(),
                     started_at_unix_ms: Some(started_at_fallback),
@@ -562,10 +622,10 @@ pub async fn enhance(
             state2.meeting_repo.patch(
                 &id,
                 yogurt_db::MeetingPatch {
-                    title: Some(title),
+                    title: Some(title).filter(|_| gone || !same_title),
                     started_at: started_at_patch,
-                    notes_md: Some(notes_md),
-                    transcript_json: Some(transcript_json),
+                    notes_md: Some(notes_md).filter(|_| gone),
+                    transcript_json: Some(transcript_json).filter(|_| gone || !same_transcript),
                     enriched_md: Some(Some(enriched_md_for_repo)),
                     ended_at: ended_at_patch,
                     starred: None,

@@ -454,6 +454,15 @@ async fn it_gets_a_meeting_after_enhance() {
         .await
         .unwrap();
     let meeting_id = created["id"].as_str().expect("id").to_string();
+    client
+        .patch(format!("http://{addr}/api/meetings/{meeting_id}"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "notes_md": "- launch checklist\n" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
 
     let _enhance_resp = client
         .post(format!("http://{addr}/api/meetings/{meeting_id}/enhance"))
@@ -611,6 +620,9 @@ async fn enhance_strips_xss_payloads_from_notes_and_transcript() {
 #[derive(Clone)]
 struct FixedLlm(String);
 
+/// Stops partway with `finish_reason: length`.
+struct CutOffLlm;
+
 #[async_trait::async_trait]
 impl LlmClient for FixedLlm {
     fn model_name(&self) -> String {
@@ -635,11 +647,51 @@ impl LlmClient for FixedLlm {
             Ok(yogurt_llm::ChatChunk {
                 delta: self.0.clone(),
                 done: false,
+                truncated: false,
                 usage: None,
             }),
             Ok(yogurt_llm::ChatChunk {
                 delta: String::new(),
                 done: true,
+                truncated: false,
+                usage: None,
+            }),
+        ];
+        Ok(futures_util::stream::iter(chunks).boxed())
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmClient for CutOffLlm {
+    fn model_name(&self) -> String {
+        "cut-off".into()
+    }
+
+    async fn complete(&self, _req: ChatRequest) -> anyhow::Result<yogurt_llm::ChatResponse> {
+        Ok(yogurt_llm::ChatResponse {
+            content: "## Decisions\n- Pro tier goes to".into(),
+            model: "cut-off".into(),
+            usage: None,
+        })
+    }
+
+    async fn stream(
+        &self,
+        _req: ChatRequest,
+    ) -> anyhow::Result<
+        futures_util::stream::BoxStream<'static, anyhow::Result<yogurt_llm::ChatChunk>>,
+    > {
+        let chunks = vec![
+            Ok(yogurt_llm::ChatChunk {
+                delta: "## Decisions\n- Pro tier goes to".into(),
+                done: false,
+                truncated: false,
+                usage: None,
+            }),
+            Ok(yogurt_llm::ChatChunk {
+                delta: String::new(),
+                done: true,
+                truncated: true,
                 usage: None,
             }),
         ];
@@ -701,6 +753,154 @@ async fn enhance_fails_loudly_when_the_model_returns_nothing() {
             .unwrap_or(true),
         "no markdown file must be written for an empty reply"
     );
+}
+
+/// Half a document must not be stored as the notes.
+#[tokio::test(flavor = "multi_thread")]
+async fn enhance_saves_nothing_when_the_reply_is_cut_off() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (state, token, tmp) = build_test_state(port, Arc::new(CutOffLlm));
+    let _server = serve(state.clone(), listener).await;
+    let meeting_id = state.meetings.create().await.id;
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/api/meetings/{meeting_id}/enhance"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "notes_md": "- pricing\n- 247k\n",
+            "transcript_json": r#"[{"ts_ms":1000,"channel":"them","text":"base salary is two forty seven"}]"#,
+            "title": "Cut-off reply",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        502,
+        "a cut-off model reply is a failed enhance"
+    );
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("output limit"), "got: {body}");
+
+    let conn = rusqlite::Connection::open(tmp.path().join("yogurt-test.db")).unwrap();
+    let rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM meetings WHERE id = ?1",
+            [meeting_id.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        rows, 0,
+        "no enriched row must be written for a cut-off reply"
+    );
+    assert!(
+        std::fs::read_dir(tmp.path().join("notes"))
+            .map(|d| d.count() == 0)
+            .unwrap_or(true),
+        "no markdown file must be written for a cut-off reply"
+    );
+}
+
+struct HeldLlm {
+    asked: Arc<tokio::sync::Notify>,
+    go: Arc<tokio::sync::Semaphore>,
+}
+
+#[async_trait::async_trait]
+impl LlmClient for HeldLlm {
+    fn model_name(&self) -> String {
+        "held".into()
+    }
+
+    async fn complete(&self, _req: ChatRequest) -> anyhow::Result<yogurt_llm::ChatResponse> {
+        unreachable!("enhance streams")
+    }
+
+    async fn stream(
+        &self,
+        _req: ChatRequest,
+    ) -> anyhow::Result<
+        futures_util::stream::BoxStream<'static, anyhow::Result<yogurt_llm::ChatChunk>>,
+    > {
+        self.asked.notify_one();
+        self.go.acquire().await?.forget();
+        let chunk = yogurt_llm::ChatChunk {
+            delta: "## Summary\n- Ship on Friday\n".into(),
+            done: true,
+            truncated: false,
+            usage: None,
+        };
+        Ok(futures_util::stream::iter([Ok(chunk)]).boxed())
+    }
+}
+
+/// The page sends its own copy of the notes, which a save can overtake: Re-enhance clicked before
+/// the autosave, then more typing while the model runs, or End's copy sent again on a reload.
+#[tokio::test(flavor = "multi_thread")]
+async fn enhance_keeps_notes_saved_while_it_runs() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked = Arc::new(tokio::sync::Notify::new());
+    let go = Arc::new(tokio::sync::Semaphore::new(0));
+    let llm = HeldLlm {
+        asked: asked.clone(),
+        go: go.clone(),
+    };
+    let (state, token, _tmp) = build_test_state(port, Arc::new(llm));
+    let _server = serve(state.clone(), listener).await;
+    let meeting_id = state.meetings.create().await.id;
+    let api = format!("http://127.0.0.1:{port}/api/meetings/{meeting_id}");
+    let client = reqwest::Client::new();
+    state
+        .meeting_repo
+        .create(yogurt_db::NewMeeting {
+            title: "Release".into(),
+            started_at_unix_ms: None,
+            id: Some(meeting_id.to_string()),
+        })
+        .unwrap();
+    let save = |notes: &'static str| {
+        client
+            .patch(&api)
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "notes_md": notes }))
+            .send()
+    };
+    save("- ship friday\n")
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let enhance = tokio::spawn(
+        client
+            .post(format!("{api}/enhance"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "notes_md": "- ship friday\n- alice owns it\n",
+                "transcript_json": r#"[{"ts_ms":1000,"channel":"them","text":"we can ship the release on friday"}]"#,
+            }))
+            .send(),
+    );
+    asked.notified().await;
+    let typed = "- ship friday\n- alice owns it\n- typed while it ran\n";
+    save(typed).await.unwrap().error_for_status().unwrap();
+    go.add_permits(1);
+    enhance.await.unwrap().unwrap().error_for_status().unwrap();
+
+    let m: serde_json::Value = client
+        .get(&api)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(m["notes_md"], typed);
+    assert_eq!(m["llm_model"], "held", "the enhance landed");
 }
 
 /// Regression: the model folded the one-word note `247k` into `Base salary: 247k`.
@@ -1068,4 +1268,122 @@ async fn enhance_suggests_titles_only_for_a_default_title_until_dismissed() {
     let m = get(untold).await;
     assert_eq!(m["title"], untold_title);
     assert!(m["title_suggestions"].is_array());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn enhance_fallback_preserves_original_segment_boundaries() {
+    unsafe {
+        std::env::remove_var("YOGURT_LLM_BASE_URL");
+        std::env::remove_var("YOGURT_LLM_API_KEY");
+        std::env::remove_var("YOGURT_LLM_MODEL");
+    }
+
+    let (addr, token, _handle, _tmp, _db_path) = spawn_server().await;
+    let client = reqwest::Client::new();
+
+    let created: serde_json::Value = client
+        .post(format!("http://{addr}/api/meetings"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let meeting_id = created["id"].as_str().unwrap().to_string();
+
+    // Two consecutive same-speaker segments within 10 s would coalesce in `compact_transcript`.
+    // The mock fallback must still emit a bullet per original segment so the second segment's
+    // action item is not dropped after the first segment's 8-word cap.
+    let transcript_json = serde_json::json!([
+        {
+            "ts_ms": 5000,
+            "channel": "them",
+            "text": "We reviewed the quarterly roadmap and enterprise pricing options in detail today"
+        },
+        {
+            "ts_ms": 9000,
+            "channel": "them",
+            "text": "Sarah will send the updated contract to finance by Friday"
+        }
+    ])
+    .to_string();
+
+    let resp = client
+        .post(format!("http://{addr}/api/meetings/{meeting_id}/enhance"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "notes_md": "",
+            "transcript_json": transcript_json,
+            "title": "Action item preservation",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let enriched = body["enriched_md"].as_str().unwrap();
+    assert!(
+        enriched.contains("We reviewed the quarterly roadmap"),
+        "first segment preserved: {enriched}"
+    );
+    assert!(
+        enriched.contains("Sarah will send the updated contract"),
+        "second segment action item preserved: {enriched}"
+    );
+    assert!(
+        enriched.contains(r#"data-ts="5""#) && enriched.contains(r#"data-ts="9""#),
+        "each segment keeps its timestamp: {enriched}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn enhance_skips_status_only_transcripts_as_too_short() {
+    unsafe {
+        std::env::remove_var("YOGURT_LLM_BASE_URL");
+        std::env::remove_var("YOGURT_LLM_API_KEY");
+        std::env::remove_var("YOGURT_LLM_MODEL");
+    }
+
+    let (addr, token, _handle, _tmp, _db_path) = spawn_server().await;
+    let client = reqwest::Client::new();
+
+    let created: serde_json::Value = client
+        .post(format!("http://{addr}/api/meetings"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let meeting_id = created["id"].as_str().unwrap().to_string();
+
+    let transcript_json = serde_json::json!([
+        {
+            "ts_ms": 1000,
+            "channel": "system",
+            "text": "[stt overloaded, transcript may be lossy]"
+        }
+    ])
+    .to_string();
+
+    let resp = client
+        .post(format!("http://{addr}/api/meetings/{meeting_id}/enhance"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "notes_md": "",
+            "transcript_json": transcript_json,
+            "title": "Status only",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        200,
+        "status-only transcript must be skipped as too_short, not 502"
+    );
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["too_short"].as_bool(), Some(true), "got: {body}");
 }

@@ -3,6 +3,7 @@ use std::ffi::c_void;
 use std::ptr::{null_mut, NonNull};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
@@ -12,7 +13,9 @@ use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSPasteboard, NSPasteboardItem,
     NSPasteboardTypeString, NSPasteboardWriting, NSWorkspace,
 };
-use objc2_core_foundation::{kCFRunLoopCommonModes, CFMachPort, CFRetained, CFRunLoop};
+use objc2_core_foundation::{
+    kCFRunLoopCommonModes, kCFRunLoopDefaultMode, CFMachPort, CFRetained, CFRunLoop,
+};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventTapLocation, CGEventTapOptions,
     CGEventTapPlacement, CGEventTapProxy, CGEventType,
@@ -62,6 +65,7 @@ pub enum TapError {
 }
 
 /// Starts the hotkey tap on its own thread with its own run loop.
+/// The thread ends when macOS drops the tap, so a finished handle means no key reaches it any more and the caller must start another.
 /// `cleaning_up` says a finished clip waits on its cleanup, which turns the hotkey into Skip and Esc into Cancel.
 /// `stopped_alone` says, once, that the hands-free clip stopped without the hotkey, so the next press starts a clip and Esc reaches the app.
 /// While `recording` holds a live recorder, every key goes to it and reaches no app.
@@ -72,9 +76,9 @@ pub fn spawn_tap(
     cleaning_up: impl Fn() -> bool + Send + 'static,
     stopped_alone: impl Fn() -> bool + Send + 'static,
     emit: impl Fn(Action, Instant) + Send + 'static,
-) -> Result<(), TapError> {
+) -> Result<JoinHandle<()>, TapError> {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("yogurt-voice-tap".into())
         .spawn(move || {
             let tap = Box::new(Tap {
@@ -123,16 +127,32 @@ pub fn spawn_tap(
             };
             run_loop.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
             CGEvent::tap_enable(&port, true);
-            // Leaked only once the tap exists: it lives for the rest of the process, and the callback holds a raw pointer to it.
-            let tap = Box::leak(tap);
-            let _ = tap.port.set(port);
+            if !CGEvent::tap_is_enabled(&port) {
+                port.invalidate();
+                let _ = ready_tx.send(Err(TapError::Create));
+                return;
+            }
+            let _ = tap.port.set(port.clone());
             let _ = ready_tx.send(Ok(()));
-            CFRunLoop::run();
+            run_until_dropped(&port);
+            // Before `tap` is freed, since the callback holds a raw pointer to it.
+            port.invalidate();
         })
         .map_err(|e| TapError::Thread(e.to_string()))?;
     ready_rx
         .recv()
-        .map_err(|e| TapError::Thread(e.to_string()))?
+        .map_err(|e| TapError::Thread(e.to_string()))??;
+    Ok(thread)
+}
+
+const TAP_CHECK_SECS: f64 = 2.0;
+
+/// Asks macOS whether the tap is on, because the port cannot say: this process owns it, so it stays valid after the window server that fed it dies.
+/// A tap found off is not turned back on, since the gesture may have missed the key's release: a new tap starts clean.
+fn run_until_dropped(port: &CFMachPort) {
+    while CGEvent::tap_is_enabled(port) {
+        CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, TAP_CHECK_SECS, false);
+    }
 }
 
 /// Touched only on the tap thread, except `hotkey`.
@@ -447,7 +467,26 @@ fn restore(pb: &NSPasteboard, saved: Vec<Vec<(Retained<NSString>, Retained<NSDat
 
 #[cfg(test)]
 mod tests {
-    use super::{joined, still_before, Last};
+    use std::ptr::null_mut;
+
+    use objc2_core_foundation::CFMachPort;
+
+    use super::{joined, run_until_dropped, still_before, Last};
+
+    #[test]
+    fn a_tap_macos_dropped_ends_the_loop_though_its_port_is_valid() {
+        // A port no tap feeds, which needs no Accessibility and is what a window server crash leaves behind.
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let port = unsafe { CFMachPort::new(None, None, null_mut(), null_mut()) }.unwrap();
+            run_until_dropped(&port);
+            let _ = done.send(port.is_valid());
+        });
+        assert_eq!(
+            ended.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(true)
+        );
+    }
 
     #[test]
     fn only_an_untouched_caret_in_the_same_app_follows_the_last_paste() {

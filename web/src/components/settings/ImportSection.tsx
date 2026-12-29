@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
 import { Button } from "../Button";
 import { Card } from "../Card";
+import { SECRET_FIELD } from "../field";
 import {
   IMPORT_KEY,
   importApi,
@@ -61,7 +62,7 @@ function KeyForm({ onSaved }: { onSaved: () => void }) {
       <div className="flex flex-wrap items-center gap-2">
         <input
           type="password"
-          autoComplete="off"
+          {...SECRET_FIELD}
           placeholder="Paste key…"
           aria-label="Granola API key"
           className={`${INPUT_MONO} min-w-0 flex-1`}

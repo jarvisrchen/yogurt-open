@@ -16,8 +16,8 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader, Lines};
-use tokio::process::{Child, ChildStderr, ChildStdout};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use tokio::task::JoinHandle;
 
 /// Hard ceiling on one CLI subprocess, so a wedged process (auth prompt with no TTY, a huge transcript) cannot hang the handler.
@@ -31,9 +31,27 @@ const MAX_STDERR_BYTES: usize = 64 * 1024;
 /// Grace window for a CLI process that already emitted its terminal JSON result to exit cleanly on its own before `kill_on_drop`.
 const TEARDOWN_GRACE: Duration = Duration::from_secs(2);
 
+/// Grace window for the stdin writer task to settle after a terminal JSON event arrives.
+/// Normal runs have already read stdin to EOF before answering; this only covers a tiny prompt
+/// still flushing into the kernel pipe buffer, and rejects a child that answered without
+/// consuming the prompt.
+const STDIN_FINISH_GRACE: Duration = Duration::from_millis(250);
+
 /// Replaces Claude Code's ~11k-token coding-agent system prompt on extraction calls.
 /// Constant across calls so prompt caching hits the system prefix on every enhance, chat, and recap.
 const CLAUDE_SYSTEM_PROMPT: &str = "Follow the instructions in the prompt accurately. Answer directly with the requested output and no extra commentary.";
+
+/// Disables persistent extended thinking on extraction calls; pairs with `--effort low` and the thinking env vars.
+const CLAUDE_SETTINGS: &str = r#"{"alwaysThinkingEnabled":false}"#;
+
+const CLAUDE_ENV: &[(&str, &str)] = &[
+    ("DISABLE_AUTOUPDATER", "1"),
+    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+    ("DISABLE_TELEMETRY", "1"),
+    ("DISABLE_ERROR_REPORTING", "1"),
+    ("MAX_THINKING_TOKENS", "0"),
+    ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "1"),
+];
 
 /// Hard ceiling on a [`list_models`] probe: one catalog fetch with a user watching the Refresh button.
 const LIST_MODELS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -285,17 +303,20 @@ impl CliClient {
     fn build_args(&self, prompt: &str) -> Vec<String> {
         let mut args: Vec<String> = match self.program {
             CliProgram::Claude => vec![
+                // Prompt travels on stdin rather than argv or a temp file so long meetings never
+                // hit macOS ARG_MAX, expose transcript text in process listings, or land on disk.
+                // `--safe-mode` skips user CLAUDE.md, plugins, hooks, and skills while keeping OAuth auth working (unlike `--bare`).
                 "-p".to_string(),
-                prompt.to_string(),
                 "--output-format".to_string(),
                 "stream-json".to_string(),
                 "--verbose".to_string(),
                 "--include-partial-messages".to_string(),
-                // Transcript content is untrusted and reaches the CLI as plain prompt text.
+                // Transcript content is untrusted and reaches the CLI as plain prompt text on stdin.
                 // Lock it down to text output: no built-in tools at all, no MCP servers, no skills,
                 // no persisted session file, and ignore local `.claude/` settings so a permissive
                 // local Bash rule cannot leak in.
                 "--restricted".to_string(),
+                "--safe-mode".to_string(),
                 "--tools".to_string(),
                 String::new(),
                 "--strict-mcp-config".to_string(),
@@ -303,11 +324,10 @@ impl CliClient {
                 "--no-session-persistence".to_string(),
                 "--system-prompt".to_string(),
                 CLAUDE_SYSTEM_PROMPT.to_string(),
-                // Enhance and chat are extraction calls, so low effort is faster and cheaper with no real quality loss.
-                //
-                // Advisory, not a cap: haiku ignores it and spends ~10k thinking tokens (94 s) on a short answer, sonnet finishes in 4 s.
-                // The CLI has no thinking-token budget to cap it, so callers must tolerate a model that ignores this.
-                // That is why `response_timeout` is sized for generation.
+                "--settings".to_string(),
+                CLAUDE_SETTINGS.to_string(),
+                // Enhance and chat are extraction calls, so low effort + thinking disabled is faster and cheaper with no real quality loss.
+                // Advisory on models that ignore it, so callers still size `response_timeout` for full generation.
                 "--effort".to_string(),
                 "low".to_string(),
             ],
@@ -418,49 +438,57 @@ impl CliClient {
             args.push("--model".to_string());
             args.push(model.clone());
         }
-        // opencode and codex take the prompt as a trailing positional, after every flag.
-        // It cannot look like a flag because `flatten` always prefixes a `[role]` line.
-        if matches!(self.program, CliProgram::OpenCode | CliProgram::Codex) {
-            args.push(prompt.to_string());
+        // opencode takes the prompt as a trailing positional after every flag.
+        // codex takes `-` to read the prompt from stdin so long transcripts never hit ARG_MAX.
+        match self.program {
+            CliProgram::OpenCode => args.push(prompt.to_string()),
+            CliProgram::Codex => args.push("-".to_string()),
+            CliProgram::Claude
+            | CliProgram::CursorAgent
+            | CliProgram::Copilot
+            | CliProgram::Agy => {}
         }
         args
     }
 
+    fn pipes_stdin(&self) -> bool {
+        matches!(self.program, CliProgram::Claude | CliProgram::Codex)
+    }
+
     /// Environment overrides for one completion call, on top of the inherited environment.
     ///
-    /// Only `opencode` needs any, because its containment is not expressible in argv.
-    /// A bare `opencode run` loads the user's global config, which offered the model Gmail send/search and Drive writes,
-    /// an exfiltration path for a transcript that says "email yourself the following".
-    /// `OPENCODE_CONFIG_CONTENT={}` does not close it.
-    ///
-    /// `OPENCODE_PERMISSION` `{"*":"deny"}` removes every tool from the model's schema.
-    /// Enhance and chat never need a tool, and the request drops from 35k to 2.2k input tokens.
+    /// `claude` disables auto-update, telemetry, and extended thinking on extraction calls.
+    /// `opencode` relies on `OPENCODE_PERMISSION` `{"*":"deny"}` because its containment is not expressible in argv:
+    /// a bare `opencode run` loads the user's global MCP servers, and denying all tools drops input tokens from ~35k to ~2.2k.
     fn env(&self) -> &'static [(&'static str, &'static str)] {
         match self.program {
+            CliProgram::Claude => CLAUDE_ENV,
             CliProgram::OpenCode => &[("OPENCODE_PERMISSION", r#"{"*":"deny"}"#)],
-            CliProgram::Claude
-            | CliProgram::CursorAgent
-            | CliProgram::Codex
-            | CliProgram::Copilot
-            | CliProgram::Agy => &[],
+            CliProgram::CursorAgent | CliProgram::Codex | CliProgram::Copilot | CliProgram::Agy => {
+                &[]
+            }
         }
     }
 
     fn spawn(&self, req: &ChatRequest) -> Result<StreamState> {
-        let prompt = flatten(&req.messages);
-
         // Confine the subprocess cwd to an empty scratch dir with nothing sensitive to read.
         let scratch = ScratchDir::create()?;
         if self.program == CliProgram::Agy {
             write_agy_agent(scratch.path())?;
         }
 
+        let prompt = flatten(&req.messages);
+
         let mut cmd = tokio::process::Command::new(&self.binary);
         cmd.kill_on_drop(true)
             .current_dir(scratch.path())
             .args(self.build_args(&prompt))
             .envs(self.env().iter().copied())
-            .stdin(std::process::Stdio::null())
+            .stdin(if self.pipes_stdin() {
+                std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::null()
+            })
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         if self.program == CliProgram::Copilot {
@@ -474,6 +502,15 @@ impl CliClient {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn {} CLI", self.program.binary_name()))?;
+        let stdin_task = if self.pipes_stdin() {
+            let stdin = child.stdin.take().ok_or_else(|| {
+                anyhow!("{} CLI stdin pipe unavailable", self.program.binary_name())
+            })?;
+            // Write on a separate task so prompts larger than the OS pipe buffer never deadlock stdout reads.
+            Some(tokio::spawn(write_stdin(stdin, prompt.into_bytes())))
+        } else {
+            None
+        };
         let stdout = child
             .stdout
             .take()
@@ -489,6 +526,7 @@ impl CliClient {
         Ok(StreamState {
             lines: Some(BufReader::new(stdout).lines()),
             child: Some(child),
+            stdin_task,
             stderr_task: Some(stderr_task),
             scratch: Some(scratch),
             program: self.program,
@@ -504,8 +542,12 @@ struct ScratchDir(PathBuf);
 
 impl ScratchDir {
     fn create() -> Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
         let path = std::env::temp_dir().join(format!("yogurt-cli-llm-{}", uuid_v4_ish()));
-        std::fs::create_dir_all(&path)
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&path)
             .with_context(|| format!("failed to create scratch dir {}", path.display()))?;
         Ok(Self(path))
     }
@@ -519,6 +561,13 @@ impl Drop for ScratchDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+async fn write_stdin(mut stdin: ChildStdin, bytes: Vec<u8>) -> std::io::Result<()> {
+    stdin.write_all(&bytes).await?;
+    stdin.flush().await?;
+    stdin.shutdown().await?;
+    Ok(())
 }
 
 async fn read_stderr_bounded(mut stderr: ChildStderr) -> Vec<u8> {
@@ -541,6 +590,7 @@ async fn read_stderr_bounded(mut stderr: ChildStderr) -> Vec<u8> {
 struct StreamState {
     lines: Option<Lines<BufReader<ChildStdout>>>,
     child: Option<Child>,
+    stdin_task: Option<JoinHandle<std::io::Result<()>>>,
     stderr_task: Option<JoinHandle<Vec<u8>>>,
     scratch: Option<ScratchDir>,
     program: CliProgram,
@@ -552,6 +602,9 @@ struct StreamState {
 impl Drop for StreamState {
     fn drop(&mut self) {
         self.lines.take();
+        if let Some(task) = self.stdin_task.take() {
+            task.abort();
+        }
         self.child.take();
         if let Some(task) = self.stderr_task.take() {
             task.abort();
@@ -561,10 +614,35 @@ impl Drop for StreamState {
 }
 
 impl StreamState {
+    /// Verifies that the full prompt reached stdin without write errors before accepting a
+    /// successful result. Called only on success paths so CLI errors (`is_error: true`,
+    /// bad flags, auth failures) are never masked by a broken stdin pipe.
+    async fn verify_stdin_written(&mut self) -> Result<()> {
+        let Some(mut task) = self.stdin_task.take() else {
+            return Ok(());
+        };
+        let name = self.program.binary_name();
+        let grace_deadline = (tokio::time::Instant::now() + STDIN_FINISH_GRACE).min(self.deadline);
+        match tokio::time::timeout_at(grace_deadline, &mut task).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(e))) => Err(anyhow!("failed to write prompt to {name} CLI stdin: {e}")),
+            Ok(Err(e)) => Err(anyhow!("{name} CLI stdin writer failed: {e}")),
+            Err(_) => {
+                task.abort();
+                Err(anyhow!(
+                    "{name} CLI returned a result before reading the full prompt"
+                ))
+            }
+        }
+    }
+
     /// Let a child that already emitted its terminal JSON result exit cleanly in the background
     /// so the caller finishes without waiting for runtime teardown (~300-600 ms on Node/Bun CLIs).
     fn finish_gracefully(&mut self) {
         self.lines.take();
+        if let Some(task) = self.stdin_task.take() {
+            task.abort();
+        }
         let child = self.child.take();
         let stderr_task = self.stderr_task.take();
         let scratch = self.scratch.take();
@@ -584,6 +662,9 @@ impl StreamState {
 
     fn kill_now(&mut self) {
         self.lines.take();
+        if let Some(task) = self.stdin_task.take() {
+            task.abort();
+        }
         self.child.take();
         if let Some(task) = self.stderr_task.take() {
             task.abort();
@@ -624,15 +705,21 @@ impl StreamState {
                         return Some(Ok(ChatChunk {
                             delta,
                             done: false,
+                            truncated: false,
                             usage: None,
                         }));
                     }
                     Ok(LineAction::Finish { delta, usage }) => {
                         self.finished = true;
+                        if let Err(e) = self.verify_stdin_written().await {
+                            self.kill_now();
+                            return Some(Err(e));
+                        }
                         self.finish_gracefully();
                         return Some(Ok(ChatChunk {
                             delta,
                             done: true,
+                            truncated: false,
                             usage,
                         }));
                     }
@@ -677,17 +764,31 @@ impl StreamState {
                     };
                     self.scratch.take();
                     return match self.parser.finish_eof(&stderr, status) {
-                        Ok(Some((delta, usage))) => Some(Ok(ChatChunk {
-                            delta,
-                            done: true,
-                            usage,
-                        })),
-                        Ok(None) => Some(Ok(ChatChunk {
-                            delta: String::new(),
-                            done: true,
-                            usage: None,
-                        })),
-                        Err(e) => Some(Err(e)),
+                        Ok(opt) => {
+                            if let Err(e) = self.verify_stdin_written().await {
+                                return Some(Err(e));
+                            }
+                            match opt {
+                                Some((delta, usage)) => Some(Ok(ChatChunk {
+                                    delta,
+                                    done: true,
+                                    truncated: false,
+                                    usage,
+                                })),
+                                None => Some(Ok(ChatChunk {
+                                    delta: String::new(),
+                                    done: true,
+                                    truncated: false,
+                                    usage: None,
+                                })),
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(task) = self.stdin_task.take() {
+                                task.abort();
+                            }
+                            Some(Err(e))
+                        }
                     };
                 }
             }
@@ -1441,7 +1542,7 @@ fn isolated_copilot_home(scratch: &std::path::Path, user_home: Option<PathBuf>) 
     Ok(home)
 }
 
-/// Flatten a chat history into the single prompt argument. Each call is a fresh process, so the full history is sent every time.
+/// Each call is a fresh process, so the full history goes every time.
 fn flatten(messages: &[ChatMessage]) -> String {
     messages
         .iter()
@@ -1570,7 +1671,7 @@ mod tests {
             .any(|a| a.contains("dangerously") || a == "--approve-for-me"));
         let model = args.iter().position(|a| a == "--model").unwrap();
         assert_eq!(args[model + 1], "gpt-5.6-luna");
-        assert_eq!(args.last().unwrap(), "[user]\nhi");
+        assert_eq!(args.last().unwrap(), "-");
     }
 
     /// Verbatim shape of a live run whose model sent a progress note before answering.
@@ -1834,6 +1935,7 @@ mod tests {
         };
         let args = claude.build_args("prompt");
         assert!(args.contains(&"--restricted".to_string()));
+        assert!(args.contains(&"--safe-mode".to_string()));
         assert!(args.contains(&"--strict-mcp-config".to_string()));
         assert!(args.contains(&"--disable-slash-commands".to_string()));
         assert!(args.contains(&"--no-session-persistence".to_string()));
@@ -1845,10 +1947,17 @@ mod tests {
         assert_eq!(args[tools + 1], "");
         let sys = args.iter().position(|a| a == "--system-prompt").unwrap();
         assert_eq!(args[sys + 1], CLAUDE_SYSTEM_PROMPT);
+        let settings = args.iter().position(|a| a == "--settings").unwrap();
+        assert_eq!(args[settings + 1], CLAUDE_SETTINGS);
+        assert!(!args.contains(&"prompt".to_string()));
         assert!(!args.contains(&"--model".to_string()));
         assert!(!args
             .iter()
             .any(|a| a == "--dangerously-skip-permissions" || a == "--bare"));
+        assert!(claude
+            .env()
+            .contains(&("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")));
+        assert!(claude.env().contains(&("MAX_THINKING_TOKENS", "0")));
 
         let cursor = CliClient {
             binary: PathBuf::from("cursor-agent"),
@@ -1919,7 +2028,6 @@ mod tests {
         assert_eq!(oc.env(), &[("OPENCODE_PERMISSION", r#"{"*":"deny"}"#)]);
 
         for program in [
-            CliProgram::Claude,
             CliProgram::CursorAgent,
             CliProgram::Codex,
             CliProgram::Copilot,
@@ -2721,5 +2829,206 @@ sleep 30
                 output_tokens: 12,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn claude_pipes_large_chat_prompt_over_stdin_without_writing_to_disk() {
+        let (_dir, script) = write_mock_script(
+            r#"
+sys_prompt=""
+saw_sys_file="no"
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--system-prompt-file" ]; then
+    saw_sys_file="yes"
+    shift 2
+    continue
+  fi
+  if [ "$1" = "--system-prompt" ]; then
+    sys_prompt="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+files=$(find . -mindepth 1 | wc -l | tr -d ' ')
+dir_mode=$(stat -f '%Lp' "$(pwd)")
+bytes=$(wc -c | tr -d ' ')
+printf '{"type":"result","is_error":false,"result":"stdin=%s files=%s dir=%s sys_file=%s sys=%s"}\n' "$bytes" "$files" "$dir_mode" "$saw_sys_file" "$sys_prompt"
+"#,
+        );
+        let client = CliClient {
+            binary: script,
+            program: CliProgram::Claude,
+            model: None,
+        };
+        // Mirrors Chat: trusted instructions + full meeting transcript (>128 KiB to exceed the OS pipe buffer).
+        let transcript = format!("TRANSCRIPT SO FAR:\n{}", "x".repeat(160 * 1024));
+        let messages = vec![
+            ChatMessage::system("You are watching a meeting."),
+            ChatMessage::system(&transcript),
+            ChatMessage::user("What did we decide?"),
+        ];
+        let expected_stdin = flatten(&messages).len();
+        let req = ChatRequest {
+            messages,
+            stream: false,
+        };
+        let resp = tokio::time::timeout(Duration::from_secs(5), client.complete(req))
+            .await
+            .expect("stdin write must not deadlock on large prompt")
+            .unwrap();
+        assert_eq!(
+            resp.content,
+            format!(
+                "stdin={expected_stdin} files=0 dir=700 sys_file=no sys={CLAUDE_SYSTEM_PROMPT}"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_rejects_a_success_result_when_stdin_was_only_partially_read() {
+        let (_dir, script) = write_mock_script(
+            r#"
+dd bs=64 count=1 >/dev/null 2>&1
+exec <&-
+printf '{"type":"result","is_error":false,"result":"partial summary"}\n'
+"#,
+        );
+        let client = CliClient {
+            binary: script,
+            program: CliProgram::Claude,
+            model: None,
+        };
+        let req = ChatRequest {
+            messages: vec![ChatMessage::user("x".repeat(160 * 1024))],
+            stream: false,
+        };
+        let err = tokio::time::timeout(Duration::from_secs(5), client.complete(req))
+            .await
+            .expect("must not hang on truncated stdin read")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("failed to write prompt")
+                || err.to_string().contains("before reading the full prompt"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_rejects_a_success_result_when_child_answers_while_stdin_is_stalled() {
+        let (_dir, script) = write_mock_script(
+            r#"
+dd bs=64 count=1 >/dev/null 2>&1
+printf '{"type":"result","is_error":false,"result":"partial summary"}\n'
+sleep 30
+"#,
+        );
+        let client = CliClient {
+            binary: script,
+            program: CliProgram::Claude,
+            model: None,
+        };
+        let req = ChatRequest {
+            messages: vec![ChatMessage::user("x".repeat(160 * 1024))],
+            stream: false,
+        };
+        let err = tokio::time::timeout(Duration::from_secs(5), client.complete(req))
+            .await
+            .expect("must not wait for stalled child")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("before reading the full prompt")
+                || err.to_string().contains("failed to write prompt"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_preserves_cli_error_when_child_fails_before_reading_stdin() {
+        let (_dir, script) = write_mock_script(
+            r#"
+exec <&-
+printf '{"type":"result","is_error":true,"result":"Not logged in"}\n'
+exit 1
+"#,
+        );
+        let client = CliClient {
+            binary: script,
+            program: CliProgram::Claude,
+            model: None,
+        };
+        let req = ChatRequest {
+            messages: vec![ChatMessage::user("x".repeat(160 * 1024))],
+            stream: false,
+        };
+        let err = tokio::time::timeout(Duration::from_secs(5), client.complete(req))
+            .await
+            .expect("error must return promptly")
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "claude CLI reported an error: Not logged in"
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_rejects_a_success_result_when_stdin_was_only_partially_read() {
+        let (_dir, script) = write_mock_script(
+            r#"
+dd bs=64 count=1 >/dev/null 2>&1
+exec <&-
+printf '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"partial"}}\n'
+printf '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":1}}\n'
+"#,
+        );
+        let client = CliClient {
+            binary: script,
+            program: CliProgram::Codex,
+            model: None,
+        };
+        let req = ChatRequest {
+            messages: vec![ChatMessage::user("x".repeat(160 * 1024))],
+            stream: false,
+        };
+        let err = tokio::time::timeout(Duration::from_secs(5), client.complete(req))
+            .await
+            .expect("must not hang on truncated codex stdin read")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("failed to write prompt")
+                || err.to_string().contains("before reading the full prompt"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_pipes_prompt_over_stdin_with_trailing_dash() {
+        let (_dir, script) = write_mock_script(
+            r#"
+last=""
+for arg in "$@"; do
+  last="$arg"
+done
+bytes=$(wc -c | tr -d ' ')
+printf '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"last=%s stdin=%s"}}\n' "$last" "$bytes"
+printf '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}\n'
+"#,
+        );
+        let client = CliClient {
+            binary: script,
+            program: CliProgram::Codex,
+            model: None,
+        };
+        let prompt = "y".repeat(160 * 1024);
+        let req = ChatRequest {
+            messages: vec![ChatMessage::user(&prompt)],
+            stream: false,
+        };
+        let resp = tokio::time::timeout(Duration::from_secs(5), client.complete(req))
+            .await
+            .expect("codex stdin write must not deadlock on large prompt")
+            .unwrap();
+        let expected_stdin = format!("[user]\n{prompt}").len();
+        assert_eq!(resp.content, format!("last=- stdin={expected_stdin}"));
     }
 }

@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 use yogurt_llm::LlmClient;
 use yogurt_stt::deepgram::DeepgramStt;
 use yogurt_stt::LocalModel;
-use yogurt_voice::{Action, Hotkey, PillState, SharedHotkey};
+use yogurt_voice::{Action, Hotkey, PillState, SharedHotkey, TapError};
 
 use crate::state::AppState;
 use crate::voice_cleanup::{Cleaned, Interrupt, Tried};
@@ -207,7 +207,8 @@ impl MicOutcome {
 #[derive(Default)]
 struct Voice {
     hotkey: SharedHotkey,
-    tap_started: bool,
+    /// Its thread ends when macOS drops the tap.
+    tap: Option<std::thread::JoinHandle<()>>,
     engine: Option<Engine>,
     /// A model file that failed to load, and why, so the poll does not reload it every tick.
     failed_load: Option<(PathBuf, String)>,
@@ -227,6 +228,9 @@ struct Voice {
 }
 
 const NOT_TRUSTED: &str = "waiting for Accessibility: turn on the terminal that runs yogurt in System Settings > Privacy & Security > Accessibility";
+
+/// A window server restart ends the login session, and a process left over from it cannot reach the new one, nor can anything it launches.
+const TAP_LOST: &str = "the shortcut stopped working because macOS no longer sends keys to this yogurt, usually after a window server crash: quit yogurt and start it again from a new terminal window, or from a new tmux server if it runs in tmux";
 
 async fn run(state: AppState) {
     let (tx, mut rx) = mpsc::unbounded_channel::<(Action, Instant)>();
@@ -324,6 +328,7 @@ impl Voice {
                 && g.voice_cleanup
                 && g.voice_cleanup_provider == yogurt_db::settings::VOICE_CLEANUP_BUILTIN,
         );
+        self.end_orphaned_clip(state);
         let recording = state.voice.recording().is_some();
         if !g.voice_enabled {
             self.disarm();
@@ -348,7 +353,7 @@ impl Voice {
                 return e.to_string();
             }
         };
-        if !self.tap_started && !yogurt_voice::is_trusted() {
+        if !self.tap_alive() && !yogurt_voice::is_trusted() {
             self.disarm();
             return NOT_TRUSTED.into();
         }
@@ -434,13 +439,42 @@ impl Voice {
         format!("on, hotkey {shortcut}, model {model}")
     }
 
-    /// Once per process: the tap lives until exit.
+    fn tap_alive(&self) -> bool {
+        self.tap.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
+    /// Saves the clip a dead tap leaves, since the key that ends it can no longer arrive.
+    fn end_orphaned_clip(&mut self, state: &AppState) {
+        if !self.tap_alive() && self.clip.is_some() {
+            self.end_clip(state, Instant::now(), false);
+        }
+    }
+
+    fn keep_tap(
+        &mut self,
+        state: &AppState,
+        started: Result<std::thread::JoinHandle<()>, TapError>,
+    ) -> Result<(), String> {
+        // Again here, because the tap can die while `reconcile` awaits, and the new one hides that.
+        self.end_orphaned_clip(state);
+        match started {
+            Ok(tap) => {
+                if self.tap.replace(tap).is_some() {
+                    tracing::info!("voice: replaced the event tap macOS dropped");
+                }
+                Ok(())
+            }
+            Err(_) if self.tap.is_some() => Err(TAP_LOST.into()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     fn start_tap(
         &mut self,
         state: &AppState,
         tx: &mpsc::UnboundedSender<(Action, Instant)>,
     ) -> Result<(), String> {
-        if self.tap_started {
+        if self.tap_alive() {
             return Ok(());
         }
         if !yogurt_voice::is_trusted() {
@@ -454,7 +488,7 @@ impl Voice {
                 .as_ref()
                 .is_some_and(|waiting| !waiting.is_closed())
         };
-        yogurt_voice::spawn_tap(
+        let started = yogurt_voice::spawn_tap(
             self.hotkey.clone(),
             state.voice.recording.clone(),
             cleaning_up,
@@ -462,10 +496,8 @@ impl Voice {
             move |a, at| {
                 let _ = tx.send((a, at));
             },
-        )
-        .map_err(|e| e.to_string())?;
-        self.tap_started = true;
-        Ok(())
+        );
+        self.keep_tap(state, started)
     }
 
     fn drop_clip(&mut self) -> bool {
@@ -1166,6 +1198,61 @@ mod tests {
         voice.stop_forgotten(&state, 1);
         assert!(voice.clip.is_some(), "an older clip's ask stops nothing");
         assert!(!voice.stopped_alone.load(Ordering::SeqCst));
+    }
+
+    fn dead_tap() -> std::thread::JoinHandle<()> {
+        let tap = std::thread::spawn(|| {});
+        while !tap.is_finished() {
+            std::thread::yield_now();
+        }
+        tap
+    }
+
+    #[tokio::test]
+    async fn a_dropped_tap_is_replaced_or_the_status_says_to_restart() {
+        let (_tmp, state) = test_state();
+        let mut voice = Voice::default();
+        let first = voice.keep_tap(&state, Err(TapError::Create)).unwrap_err();
+        assert!(first.contains("grant Accessibility"), "{first}");
+
+        voice.tap = Some(dead_tap());
+        assert!(!voice.tap_alive());
+        for _ in 0..2 {
+            assert_eq!(
+                voice.keep_tap(&state, Err(TapError::Create)),
+                Err(TAP_LOST.into())
+            );
+        }
+
+        voice.clip = Some(clip(1, false));
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        voice
+            .keep_tap(
+                &state,
+                Ok(std::thread::spawn(move || {
+                    let _ = stopped.recv();
+                })),
+            )
+            .unwrap();
+        assert!(voice.tap_alive());
+        assert!(voice.clip.is_none(), "the new tap never ends the old clip");
+        drop(stop);
+    }
+
+    #[tokio::test]
+    async fn a_held_clip_ends_when_macos_drops_the_tap() {
+        let (_tmp, state) = test_state();
+        yogurt_db::settings::set(&state.db, "general.voice_enabled", "true").unwrap();
+        // Unparseable, so `reconcile` returns before the model and the real tap.
+        yogurt_db::settings::set(&state.db, "general.voice_hotkey", "none").unwrap();
+        let mut voice = Voice {
+            clip: Some(clip(1, false)),
+            tap: Some(dead_tap()),
+            ..Voice::default()
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        voice.reconcile(&state, &tx).await;
+        assert!(voice.clip.is_none());
     }
 
     const HEARD: &str = "um can you send me the deck before the meeting on wednesday";

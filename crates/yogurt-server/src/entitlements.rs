@@ -76,6 +76,9 @@ pub trait ProHooks: std::any::Any + Send + Sync {
 
     fn meeting_stopped(&self, _state: &AppState, _m: &Meeting) {}
 
+    /// Right before Enhance calls the LLM, so background recap work does not contend with it.
+    fn meeting_enhancing(&self, _m: &Meeting) {}
+
     /// After Enhance saved its summary.
     fn meeting_enhanced(&self, _m: &Meeting) {}
 

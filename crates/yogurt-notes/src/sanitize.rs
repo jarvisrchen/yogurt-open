@@ -29,6 +29,10 @@ pub fn sanitize_enriched_md(input: &str) -> String {
         tag_attrs.insert("span", span_attrs);
         b.tag_attributes(tag_attrs);
 
+        // Markdown ends a tag at a blank line, so a value that holds one could let the rest of it out as markup.
+        b.generic_attributes(HashSet::new());
+        b.attribute_filter(|_, _, v| v.bytes().all(|c| c.is_ascii_digit()).then(|| v.into()));
+
         b.url_schemes(HashSet::new());
         b
     });
@@ -85,6 +89,14 @@ mod tests {
         assert!(out.contains("- bullet"), "bullet syntax preserved: {out}");
         assert!(out.contains("# heading"), "heading syntax preserved: {out}");
         assert!(out.contains("**bold**"), "bold syntax preserved: {out}");
+    }
+
+    #[test]
+    fn a_tag_inside_an_attribute_value_is_dropped_with_it() {
+        for attr in ["title", "data-ts"] {
+            let input = format!("<span {attr}=\"\n\n<img src=x onerror=alert(1)>\">x</span>");
+            assert_eq!(sanitize_enriched_md(&input), "<span>x</span>");
+        }
     }
 
     #[test]

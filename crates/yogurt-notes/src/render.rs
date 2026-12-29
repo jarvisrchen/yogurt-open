@@ -5,6 +5,7 @@
 
 use crate::ast::{strip_markers, Block};
 use crate::{MergedDoc, Source};
+use pulldown_cmark::{Event, Parser, Tag};
 
 pub fn to_markdown(doc: &MergedDoc) -> String {
     let mut out = String::new();
@@ -17,18 +18,28 @@ pub fn to_markdown(doc: &MergedDoc) -> String {
             out.push('\n');
         }
         in_list = is_item;
+        let own = matches!(mb.source, Source::User);
+        // AI text is escaped with its spans below.
+        let text_of = |md: &str| if own { escape_line(md) } else { md.to_string() };
         let rendered = match &mb.block {
             Block::Heading { level, text } => {
-                format!("{} {}\n\n", "#".repeat(*level as usize), text)
+                format!("{} {}\n\n", "#".repeat(*level as usize), text_of(text))
             }
-            Block::Paragraph { md } => format!("{md}\n\n"),
+            Block::Paragraph { md } => format!("{}\n\n", text_of(md)),
             Block::ListItem { md, depth } => {
-                format!("{}- {md}\n", "  ".repeat(*depth as usize))
+                format!("{}- {}\n", "  ".repeat(*depth as usize), text_of(md))
             }
             Block::CodeBlock { lang, body } => {
-                format!("```{}\n{body}\n```\n\n", lang.as_deref().unwrap_or(""))
+                // Longer than any run inside, so nothing in the body can close it.
+                let runs = body.split(|c| c != '`').map(str::len);
+                let fence = "`".repeat(runs.max().unwrap_or(0).max(2) + 1);
+                let body = escape_code(body);
+                format!(
+                    "{fence}{}\n{body}\n{fence}\n\n",
+                    escape_code(lang.as_deref().unwrap_or(""))
+                )
             }
-            Block::BlockQuote { md } => format!("> {md}\n\n"),
+            Block::BlockQuote { md } => format!("> {}\n\n", text_of(md)),
             Block::Hr => "---\n\n".into(),
         };
         let with_marks = match (&mb.source, &mb.block) {
@@ -47,6 +58,61 @@ pub fn to_markdown(doc: &MergedDoc) -> String {
         out.push_str(&with_marks);
     }
     out
+}
+
+/// Escapes the user's own line, or the sanitizer reads `a<b` as a tag and drops all that follows.
+/// Outside code an entity is already the user's source for that character, and a wire-format span is markup, so both stay.
+fn escape_line(md: &str) -> String {
+    let mut out = String::with_capacity(md.len());
+    let mut pos = 0;
+    for (ev, code) in Parser::new(md).into_offset_iter() {
+        if matches!(ev, Event::Code(_)) {
+            escape_text(&md[pos..code.start], &mut out);
+            out.push_str(&escape_code(&md[code.clone()]));
+            pos = code.end;
+        }
+    }
+    escape_text(&md[pos..], &mut out);
+    out
+}
+
+fn escape_text(md: &str, out: &mut String) {
+    for (i, c) in md.char_indices() {
+        let markup = || {
+            [
+                "<span data-ai-grey",
+                "<span data-transcript-link",
+                "</span>",
+            ]
+            .iter()
+            .any(|t| md[i..].starts_with(t))
+        };
+        if c == '<' && !markup() {
+            out.push_str("&lt;");
+        } else {
+            out.push(c);
+        }
+    }
+}
+
+/// Markdown shows an entity in code as typed, so the page decodes these again (`web/src/editor/html.ts`).
+fn escape_code(code: &str) -> String {
+    code.replace('&', "&amp;").replace('<', "&lt;")
+}
+
+/// A merged document for a reader other than the page: its code reads as typed.
+pub fn code_as_typed(md: &str) -> String {
+    let mut out = String::with_capacity(md.len());
+    let mut pos = 0;
+    for (ev, code) in Parser::new(md).into_offset_iter() {
+        if matches!(ev, Event::Code(_) | Event::Start(Tag::CodeBlock(_))) {
+            out.push_str(&md[pos..code.start]);
+            let code_md = md[code.clone()].replace("&lt;", "<").replace("&gt;", ">");
+            out.push_str(&code_md.replace("&amp;", "&"));
+            pos = code.end;
+        }
+    }
+    out + &md[pos..]
 }
 
 fn wrap_ai(rendered: &str, ts: u64, user_runs: &[(usize, usize)]) -> String {
@@ -108,7 +174,7 @@ fn paint(inner: &str, ts: u64, user_runs: &[(usize, usize)]) -> String {
             continue;
         }
         out.push_str(&grey(&inner[pos..a]));
-        out.push_str(&html_escape::encode_safe(&inner[a..b]));
+        out.push_str(&escape_line(&inner[a..b]));
         pos = b;
     }
     out.push_str(&grey(&inner[pos..]));
@@ -145,6 +211,25 @@ mod tests {
              <span data-ai-grey data-ts=\"24\"> the 5th, then 50% the following week</span> \
              <span data-transcript-link data-ts=\"24\">↳ 00:24</span>\n"
         );
+    }
+
+    #[test]
+    fn code_leaves_the_merge_escaped_and_an_export_as_typed() {
+        let typed = "- run `x<y && z` & `&lt;`\n\n```sh\nif (a<b) go\n```\n\n";
+        let blocks = crate::ast::parse_source(typed);
+        let doc = MergedDoc {
+            blocks: blocks
+                .into_iter()
+                .map(|block| MergedBlock {
+                    block,
+                    source: Source::User,
+                    user_runs: Vec::new(),
+                })
+                .collect(),
+        };
+        let stored = to_markdown(&doc);
+        assert!(!stored.contains('<'), "got: {stored}");
+        assert_eq!(code_as_typed(&stored), typed);
     }
 
     #[test]

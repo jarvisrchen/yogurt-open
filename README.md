@@ -196,6 +196,7 @@ An optional cleanup step removes ums and self-corrections, with a model that als
 This part needs Yogurt Pro.
 Yogurt Cloud is a webapp that you deploy to your own Vercel and Supabase accounts.
 Each Mac pushes its meetings there, and you read them on your phone or record a new meeting from it.
+To keep the same meetings on several Macs, turn on Sync between Macs on each of them with your Cloud PIN. It is off by default.
 
 <p align="center">
   <img src="docs/screenshots/phone-library.png" alt="The Yogurt Cloud webapp on a phone: the Record button, a device filter for each Mac and phone, and meetings grouped by day, each tagged with the device it came from" width="250">
@@ -254,6 +255,7 @@ flowchart TB
   y -. "audio, when Deepgram transcribes" .-> dg["Deepgram"]
   y -. "API key + reads, during an import" .-> gr["Granola"]
   y -. "meetings, when you push (Pro)" .-> cloud["Your Yogurt Cloud<br/>your Vercel + Supabase"]
+  cloud -. "your other Macs' meetings, with sync on" .-> y
 ```
 
 ## Privacy
@@ -266,7 +268,7 @@ Your data leaves your Mac only along the dotted lines above, and each one is a s
 | Voice audio | You pick Deepgram in **Settings -> Voice** | Deepgram. Voice never writes audio to disk. |
 | Dictated text | You turn on Voice cleanup with a cloud provider | That provider |
 | Notes and transcripts | You configure an LLM provider | That provider |
-| Meetings | You connect a Yogurt Cloud and push to it | Your own Supabase project |
+| Meetings | You connect a Yogurt Cloud and push to it | Your own Supabase project, and from there to your other Macs only between the ones where you turned on sync |
 | Voice dictionary, snippets, and daily totals | You press Upload to Cloud, or turn on Share daily totals | Your own Supabase project |
 | Granola API key | You save or test it, preview, or import | Granola, with read requests only |
 | API keys | Each is sent only to its own provider | Stored only in `~/.yogurt/keys.json`, readable by you alone |

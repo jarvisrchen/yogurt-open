@@ -671,6 +671,7 @@ mod tests {
                             ChatChunk {
                                 delta: delta.to_string(),
                                 done: i == last,
+                                truncated: false,
                                 usage,
                             },
                         )

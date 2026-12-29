@@ -15,9 +15,10 @@ interface SegmentedProps<T extends string> {
   fill?: boolean;
   /** Set on a switch that several screens each render, like the Cloud Library's Meetings | Voice, which remounts on a pick, so its thumb still slides. */
   remounts?: boolean;
+  disabled?: boolean;
 }
 
-export function Segmented<T extends string>({ label, options, value, onChange, size = "md", fill = false, remounts = false }: SegmentedProps<T>) {
+export function Segmented<T extends string>({ label, options, value, onChange, size = "md", fill = false, remounts = false, disabled = false }: SegmentedProps<T>) {
   const labels = options.map((o) => o.label).join("\n");
   const { group, thumb } = useSlidingThumb('[aria-checked="true"]', value, labels, { remember: remounts ? label : undefined });
 
@@ -41,8 +42,9 @@ export function Segmented<T extends string>({ label, options, value, onChange, s
             type="button"
             role="radio"
             aria-checked={selected}
+            disabled={disabled}
             onClick={() => onChange(opt.value)}
-            className={`relative cursor-pointer rounded-button ${SIZES[size]} ${fill ? "flex-1" : ""} font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue ${
+            className={`relative cursor-pointer disabled:cursor-default disabled:opacity-50 rounded-button ${SIZES[size]} ${fill ? "flex-1" : ""} font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue ${
               selected ? "text-ink" : "text-mut hover:text-ink"
             }`}
           >

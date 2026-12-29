@@ -60,6 +60,7 @@ fn migrations() -> Migrations<'static> {
         )),
         M::up(include_str!("../migrations/V028__meeting_snapshots.sql")),
         M::up(include_str!("../migrations/V029__snapshot_ocr.sql")),
+        M::up(include_str!("../migrations/V030__cloud_two_way.sql")),
     ])
 }
 
@@ -112,7 +113,7 @@ mod tests {
     use rusqlite::OptionalExtension;
 
     #[test]
-    fn v015_adds_source_columns_and_a_unique_index_for_imports_only() {
+    fn v015_adds_source_columns() {
         let mut conn = Connection::open_in_memory().unwrap();
         migrations().to_version(&mut conn, 15).unwrap();
         conn.execute_batch(
@@ -127,7 +128,10 @@ mod tests {
             )
         };
         assert!(ins("c", Some("granola"), Some("not_1")).is_ok());
-        assert!(ins("d", Some("granola"), Some("not_1")).is_err());
+        assert!(
+            ins("d", Some("granola"), Some("not_1")).is_ok(),
+            "a pull can bring in another Mac's import of the same note"
+        );
         assert!(ins("e", Some("granola"), Some("not_2")).is_ok());
         assert!(ins("f", None, None).is_ok());
         let native: i64 = conn
@@ -138,6 +142,59 @@ mod tests {
             )
             .unwrap();
         assert_eq!(native, 3);
+    }
+
+    #[test]
+    fn v030_keeps_pushed_meetings_and_pending_deletions() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        // V003b makes V029 the 30th migration.
+        migrations().to_version(&mut conn, 30).unwrap();
+        conn.execute_batch(
+            "INSERT INTO meetings (id, title, started_at, cloud_hash, source, source_id) \
+               VALUES ('a', 'Pushed', 1, 'h', 'granola', 'n1'), ('b', 'New', 2, NULL, NULL, NULL), ('c', 'Gone', 3, 'h', NULL, NULL);
+             DELETE FROM meetings WHERE id = 'c';",
+        )
+        .unwrap();
+        migrations().to_latest(&mut conn).unwrap();
+
+        type Row = (String, Option<String>, Option<String>, Option<i64>);
+        let rows: Vec<Row> = conn
+            .prepare("SELECT id, cloud_hash, cloud_device, cloud_seq FROM meetings ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("a".into(), Some("h".into()), None, None),
+                ("b".into(), None, None, None)
+            ]
+        );
+        let deleted_at = |id: &str| -> Option<i64> {
+            conn.query_row(
+                "SELECT deleted_at FROM cloud_deleted WHERE meeting_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap()
+        };
+        let recent = |at: Option<i64>| {
+            at.is_some_and(|at| (chrono::Utc::now().timestamp_millis() - at).abs() < 60_000)
+        };
+        assert!(
+            recent(deleted_at("c")),
+            "a deletion from before gets a time"
+        );
+        conn.execute("DELETE FROM meetings", []).unwrap();
+        assert!(recent(deleted_at("a")));
+        assert_eq!(
+            deleted_at("b"),
+            None,
+            "a meeting never pushed leaves nothing"
+        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Yogurt Cloud: status, push, and rename. Connecting takes a password, so it stays in the UI: no `ctl` command sets, reveals, or accepts a Cloud secret.
+//! Yogurt Cloud: status, push, and rename. Connecting takes a password and choosing the Macs that sync takes the PIN, so both stay in the UI: no `ctl` command sets, reveals, or accepts a Cloud secret.
 
 use clap::Subcommand;
 use serde_json::{json, Value};
@@ -7,9 +7,9 @@ use super::client::{Client, CtlError};
 
 #[derive(Subcommand, Debug)]
 pub enum CloudCmd {
-    /// Whether this instance is connected, how many meetings are not pushed, and the last push result.
+    /// Whether this instance is connected, whether it syncs with other Macs, how many meetings are not pushed, and the last result.
     Status,
-    /// Push changed meetings to the connected Yogurt Cloud now.
+    /// Push changed meetings to the connected Yogurt Cloud now, and in the sync group, download the other Macs' changes first.
     Push,
     /// Rename this Mac in the connected Yogurt Cloud.
     Rename {
@@ -64,16 +64,17 @@ pub async fn run(cmd: CloudCmd, port: Option<u16>, json_out: bool) -> Result<(),
                     "{}",
                     json!({ "last_push": v["last_push"], "last_error": v["last_error"] })
                 );
-            } else if let Some(err) = v["last_error"]["error"]
-                .as_str()
-                .filter(|_| v["last_error"]["at"].as_i64() > v["last_push"]["at"].as_i64())
-            {
+            } else if let Some(err) = push_error(&v) {
                 return Err(CtlError::local(
                     err.to_string(),
                     "check `yogurt ctl cloud status`",
                 ));
             } else {
-                println!("{}", describe_push(&v["last_push"]));
+                println!(
+                    "{}: {}",
+                    if synced(&v) { "synced" } else { "pushed" },
+                    describe_push(&v["last_push"])
+                );
             }
         }
     }
@@ -97,17 +98,59 @@ fn with_help(e: CtlError) -> CtlError {
     CtlError::local(message, help)
 }
 
+/// A finished push clears the error of an earlier one, so any error left is its own.
+fn push_error(status: &Value) -> Option<&str> {
+    status["last_error"]["error"].as_str()
+}
+
 fn describe_push(v: &Value) -> String {
     let n = |k: &str| v[k].as_i64().unwrap_or(0);
+    // Records from before two-way sync have no `pulled` counts.
+    let down = |k: &str, what: &str| match n(k) {
+        0 => String::new(),
+        d => format!("{d} {what}, "),
+    };
     format!(
-        "pushed: {} uploaded, {} deleted",
+        "{}{}{} uploaded, {} deleted",
+        down("pulled", "downloaded"),
+        down("pulled_deleted", "deleted here"),
         n("changed"),
         n("deleted")
     )
 }
 
-fn describe_interval(v: &str) -> &'static str {
+fn describe_running(push: &Value) -> Option<String> {
+    let sent = push["sent"].as_u64()?;
+    let (name, done) = if push["phase"] == "pull" {
+        ("download", "downloaded")
+    } else {
+        ("push", "sent")
+    };
+    let left = push["left_secs"]
+        .as_u64()
+        .map(|s| format!(", {} left", describe_time(s)))
+        .unwrap_or_default();
+    Some(format!(
+        "{name}: running, {sent} of {} {done}{left}",
+        push["total"]
+    ))
+}
+
+fn synced(status: &Value) -> bool {
+    status["synced"] == json!(true)
+}
+
+fn describe_sync(status: &Value) -> &'static str {
+    if synced(status) {
+        "on"
+    } else {
+        "off"
+    }
+}
+
+fn describe_interval(v: &str, synced: bool) -> &'static str {
     match v {
+        "meeting" if synced => "after each meeting, with a check every 5 minutes",
         "meeting" => "after each meeting",
         "15m" => "every 15 minutes",
         "1h" => "every hour",
@@ -173,6 +216,7 @@ fn print_status(v: &Value) {
         "meetings: {} on this Mac, {} not pushed{estimate}",
         v["meetings"], v["not_pushed"]
     );
+    println!("sync between Macs: {}", describe_sync(v));
     let interval = s("push_interval");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -181,27 +225,24 @@ fn print_status(v: &Value) {
         "off" | "?" => println!("auto-push: off"),
         _ => println!(
             "auto-push: {}, {}",
-            describe_interval(interval),
+            describe_interval(interval, synced(v)),
             describe_next(v["next_push"].as_i64(), now)
         ),
     }
-    if let Some(sent) = v["push"]["sent"].as_u64() {
-        let left = v["push"]["left_secs"]
-            .as_u64()
-            .map(|s| format!(", {} left", describe_time(s)))
-            .unwrap_or_default();
-        println!("push: running, {sent} of {} sent{left}", v["push"]["total"]);
+    if let Some(running) = describe_running(&v["push"]) {
+        println!("{running}");
     }
     let last = &v["last_push"];
+    let pass = if synced(v) { "sync" } else { "push" };
     if last.is_null() {
-        println!("last push: never");
+        println!("last {pass}: never");
     } else if let Some(err) = last["error"].as_str() {
         println!(
-            "last push: failed ({}): {err}",
+            "last {pass}: failed ({}): {err}",
             last["code"].as_str().unwrap_or("?")
         );
     } else {
-        println!("last push: {}", describe_push(last));
+        println!("last {pass}: {}", describe_push(last));
     }
 }
 
@@ -237,16 +278,55 @@ mod tests {
 
     #[test]
     fn interval_reads_plainly() {
-        assert_eq!(describe_interval("1h"), "every hour");
-        assert_eq!(describe_interval("off"), "off");
-        assert_eq!(describe_interval("?"), "off");
+        assert_eq!(describe_interval("1h", true), "every hour");
+        assert_eq!(describe_interval("off", true), "off");
+        assert_eq!(describe_interval("?", false), "off");
+        assert_eq!(describe_interval("meeting", false), "after each meeting");
+        assert!(describe_interval("meeting", true).contains("every 5 minutes"));
+    }
+
+    #[test]
+    fn sync_says_whether_it_is_on() {
+        assert_eq!(describe_sync(&json!({"synced": true})), "on");
+        assert_eq!(describe_sync(&json!({"synced": false})), "off");
+        assert_eq!(describe_sync(&json!({})), "off");
+    }
+
+    #[test]
+    fn a_push_whose_download_failed_is_an_error() {
+        let failed = json!({ "last_push": { "at": 5 }, "last_error": { "at": 5, "error": "no" } });
+        assert_eq!(push_error(&failed), Some("no"));
+        assert_eq!(
+            push_error(&json!({ "last_push": { "at": 5 }, "last_error": null })),
+            None
+        );
     }
 
     #[test]
     fn push_summary_reads_counts() {
         assert_eq!(
             describe_push(&json!({"changed": 2, "deleted": 1})),
-            "pushed: 2 uploaded, 1 deleted"
+            "2 uploaded, 1 deleted"
+        );
+        assert_eq!(
+            describe_push(&json!({"changed": 1, "deleted": 0, "pulled": 3, "pulled_deleted": 2})),
+            "3 downloaded, 2 deleted here, 1 uploaded, 0 deleted"
+        );
+    }
+
+    #[test]
+    fn a_running_sync_says_which_way_it_goes() {
+        assert_eq!(describe_running(&Value::Null), None);
+        assert_eq!(
+            describe_running(
+                &json!({"phase": "pull", "sent": 340, "total": 1412, "left_secs": 300})
+            )
+            .as_deref(),
+            Some("download: running, 340 of 1412 downloaded, about 5 min left")
+        );
+        assert_eq!(
+            describe_running(&json!({"sent": 1, "total": 2, "left_secs": null})).as_deref(),
+            Some("push: running, 1 of 2 sent")
         );
     }
 }

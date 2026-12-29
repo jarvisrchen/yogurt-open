@@ -185,6 +185,8 @@ pub struct Meeting {
     pub last_audible_ms: Arc<AtomicU64>,
     /// Unix ms the recording was paused at, or 0 while it runs. Reset on every start.
     pub paused_since_ms: Arc<AtomicU64>,
+    /// Held while an enhance works from the text it read at its start.
+    pub enhancing: Arc<()>,
 }
 
 /// Abort a spawned task when the owner is dropped. Used so the STT session
@@ -220,6 +222,7 @@ impl Meeting {
             mic_device: Mutex::new(None),
             last_audible_ms: Arc::new(AtomicU64::new(now_ms())),
             paused_since_ms: Arc::new(AtomicU64::new(0)),
+            enhancing: Arc::default(),
         }
     }
 }

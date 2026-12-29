@@ -33,7 +33,7 @@ Reads fall back to the local database (`source: db`) when no server answers, so 
 
 `yogurt ctl meeting search <word> --json` is full-text over title, notes, and transcript, newest first.
 `total` says how many matched, so raise `--limit` for a common word.
-Search one word (a person's name, a topic), not a phrase: "1:1 with Steven" matches only those words in that order.
+Every word must appear, in any order, so search only the few words that matter, and quote an exact phrase.
 The last word matches as a prefix, so "Steve" finds "Steven".
 Narrow by date client-side on `started_at`, then read it with `ctl meeting summary <id>`.
 `ctl meeting show last` is the most recent meeting.

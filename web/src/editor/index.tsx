@@ -1,11 +1,14 @@
 import { useEditor, EditorContent, type Editor } from "@tiptap/react";
 import { useEffect, useRef, type ReactNode } from "react";
 import { yogurtExtensions } from "./extensions";
+import { allDetailsOpen, setAllDetails } from "./foldDetails";
 import { markdownToHtml, docToMarkdown } from "./markdown";
 
 export interface YogurtEditorProps {
   initialMarkdown?: string;
   enrichedMarkdown?: string;
+  /** Raise it to show `enrichedMarkdown` again when it equals the last one passed but the editor has moved on. */
+  enrichedRevision?: number;
   editable?: boolean;
   onChange?: (markdown: string) => void;
   onTranscriptLinkClick?: (tsSeconds: number) => void;
@@ -20,6 +23,7 @@ export function YogurtEditor(props: YogurtEditorProps) {
   const {
     initialMarkdown = "",
     enrichedMarkdown,
+    enrichedRevision,
     editable = true,
     onChange,
     onTranscriptLinkClick,
@@ -35,11 +39,13 @@ export function YogurtEditor(props: YogurtEditorProps) {
   // Markdown last emitted via `onChange`. Hosts pass it back as `enrichedMarkdown`, and without this guard
   // every keystroke round-trips through setContent, trimming the trailing space and resetting the caret.
   const lastEmittedRef = useRef<string | null>(null);
+  const lastStreamPaintRef = useRef<number | null>(null);
+  const streamTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const editor = useEditor({
     extensions: yogurtExtensions({ placeholder }),
     editable,
-    content: markdownToHtml(initialMarkdown),
+    content: markdownToHtml(initialMarkdown, !editable),
     onUpdate: ({ editor }) => {
       if (!onChangeRef.current) return;
       try {
@@ -59,14 +65,60 @@ export function YogurtEditor(props: YogurtEditorProps) {
   }, [editor, editable]);
 
   useEffect(() => {
+    if (streamTimerRef.current !== null) {
+      clearTimeout(streamTimerRef.current);
+      streamTimerRef.current = null;
+    }
     if (!editor) return;
+    editor.storage.foldDetails.streaming = streaming;
     if (enrichedMarkdown == null) return;
     if (enrichedMarkdown === lastEmittedRef.current) return;
     lastEmittedRef.current = null;
-    const html = markdownToHtml(enrichedMarkdown);
-    // false: the server-sent doc must not round-trip back through onChange.
-    editor.commands.setContent(html, false);
-  }, [editor, enrichedMarkdown]);
+
+    const apply = () => {
+      // Only the user's own notes are editable.
+      const html = markdownToHtml(enrichedMarkdown, !editable);
+      // false: the server-sent doc must not round-trip back through onChange.
+      editor.commands.setContent(html, false);
+    };
+
+    if (!streaming) {
+      lastStreamPaintRef.current = null;
+      apply();
+      return;
+    }
+
+    // Empty snapshots arrive while the server strips `template:`/`titles:` header lines.
+    // Don't latch the throttle clock on them so the first non-empty content paints immediately.
+    if (enrichedMarkdown.length === 0) {
+      apply();
+      return;
+    }
+
+    // While streaming a long summary, full markdown->DOMPurify->ProseMirror rebuilds scale with
+    // total text so far. Paint the first frame right away, then coalesce later snapshots on an
+    // adaptive cadence so the editor stays responsive without dropping the trailing update.
+    const cadenceMs = enrichedMarkdown.length > 4000 ? 280 : enrichedMarkdown.length > 1500 ? 180 : 120;
+    const now = performance.now();
+    const elapsed = lastStreamPaintRef.current === null ? Infinity : now - lastStreamPaintRef.current;
+    if (elapsed >= cadenceMs) {
+      lastStreamPaintRef.current = now;
+      apply();
+      return;
+    }
+    streamTimerRef.current = setTimeout(() => {
+      streamTimerRef.current = null;
+      lastStreamPaintRef.current = performance.now();
+      apply();
+    }, cadenceMs - elapsed);
+
+    return () => {
+      if (streamTimerRef.current !== null) {
+        clearTimeout(streamTimerRef.current);
+        streamTimerRef.current = null;
+      }
+    };
+  }, [editor, enrichedMarkdown, editable, streaming, enrichedRevision]);
 
   useEffect(() => {
     if (!editor) return;
@@ -95,6 +147,9 @@ export function YogurtEditor(props: YogurtEditorProps) {
     };
   }, [editor]);
 
+  // TipTap 2's useEditor re-renders on every transaction, so this stays current.
+  const allOpen = editor && !editable ? allDetailsOpen(editor) : undefined;
+
   // 660px is the PRD note column width.
   return (
     <div
@@ -103,6 +158,13 @@ export function YogurtEditor(props: YogurtEditorProps) {
       data-testid="yogurt-editor"
       {...(streaming ? { "data-streaming": "" } : {})}
     >
+      {editor && !editable && !streaming && allOpen !== undefined && (
+        <div className="flex justify-end">
+          <button type="button" className="details-all" onClick={() => setAllDetails(editor, !allOpen)}>
+            {allOpen ? "Collapse all" : "Expand all"}
+          </button>
+        </div>
+      )}
       <EditorContent editor={editor} />
       {editor && !editable && !streaming && props.renderDecorations?.(editor)}
     </div>

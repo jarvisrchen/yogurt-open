@@ -25,6 +25,7 @@ import { NotesSkeleton } from "../components/NotesSkeleton";
 import { useSlidingThumb } from "../lib/useSlidingThumb";
 import { useRise } from "../lib/useRise";
 import { Slot, slots, type EnhanceVersion } from "../slots";
+import { DELETED_ELSEWHERE, usePulledMeeting } from "../lib/pulledMeeting";
 import { useTransitionTouches } from "../lib/viewTransition";
 import { useEnhanceProgress, type StoredTranscriptSegment } from "../lib/ws";
 import { useQueryClient } from "@tanstack/react-query";
@@ -71,7 +72,13 @@ interface LocationStateShape {
 
 const TOO_SHORT_REDIRECT_MS = 1400;
 
+/** Keyed, so nothing of one meeting is shown in or saved to the next. */
 export function MeetingPost() {
+  const { id } = useParams<{ id: string }>();
+  return <MeetingPostPage key={id} />;
+}
+
+function MeetingPostPage() {
   const params = useParams<{ id: string }>();
   const location = useLocation();
   const navigate = useNavigate();
@@ -115,11 +122,15 @@ export function MeetingPost() {
   const [sttEngine, setSttEngine] = useState<string | undefined>(undefined);
   const [llmModel, setLlmModel] = useState<string | undefined>(undefined);
   const [template, setTemplate] = useState<string>(AUTO_TEMPLATE);
+  // The meeting whose format was picked here and not used by an enhance yet.
+  const formatPickedFor = useRef<string | null>(null);
   const [source, setSource] = useState<{ name: string; json: MeetingSourceJson } | null>(null);
   const [enhancing, setEnhancing] = useState(false);
   const [showingVersion, setShowingVersion] = useState<EnhanceVersion>("new");
   const [keeping, setKeeping] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [actionError, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const error = actionError ?? loadError;
   const [transcriptOpen, setTranscriptOpen] = useState(stateShape.dockRecap ?? false);
   const settings = useSettings().data;
   const liveRecap = settings?.general?.live_recap ?? false;
@@ -183,13 +194,28 @@ export function MeetingPost() {
   const enrichedMdRef = useRef(enrichedMd);
   enrichedMdRef.current = enrichedMd;
 
+  const meetingIdForSaveRef = useRef(meetingId);
+  meetingIdForSaveRef.current = meetingId;
+  const notesMdRef = useRef(notesMd);
+  notesMdRef.current = notesMd;
+  const lastSavedNotesRef = useRef<string | undefined>(undefined);
+  // Autosave persists only user-produced notes. The Enhanced document is read-only.
+  const notesEditedRef = useRef(false);
+  const [notesLoaded, setNotesLoaded] = useState(false);
+
   // `force` skips the "only apply if enrichedMd is unset" guard, which protects
   // preloaded state on first load. A reload-mid-stream re-fetch must always win.
+  const [deletedElsewhere, setDeletedElsewhere] = useState(false);
+  const deletionsRef = useRef(0);
   const loadMeeting = useCallback(
     (opts?: { force?: boolean }) => {
       if (!meetingId || !token) return () => {};
       const myGen = ++generationRef.current;
       let cancelled = false;
+      // Text not saved yet, or a save in flight, is newer than anything this GET can answer.
+      const notesBefore = notesMdRef.current;
+      const deletionsBefore = deletionsRef.current;
+      const notesClean = !notesEditedRef.current || notesBefore === lastSavedNotesRef.current;
       (async () => {
         try {
           // The query useMeeting reads, so opening a meeting makes one request rather than two.
@@ -203,6 +229,9 @@ export function MeetingPost() {
             retry: false,
           });
           if (cancelled || generationRef.current !== myGen) return;
+          // A deletion that arrived meanwhile is newer than this row.
+          if (deletionsRef.current === deletionsBefore) setDeletedElsewhere(false);
+          setLoadError(null);
           if (opts?.force || enrichedMdRef.current === undefined) {
             const enriched = json.enriched_md;
             setEnrichedMd(enriched ?? "");
@@ -212,27 +241,36 @@ export function MeetingPost() {
               setPreviewHold(null);
             }
           }
-          setNotesMd(json.notes_md ?? "");
+          if (notesClean && notesMdRef.current === notesBefore) {
+            const notes = json.notes_md ?? "";
+            notesEditedRef.current = false;
+            lastSavedNotesRef.current = notes;
+            setNotesMd(notes);
+          }
+          setNotesLoaded(true);
           setTranscriptJson(json.transcript_json ?? "[]");
           setTitle(json.title ?? undefined);
           setStartedAtUnixMs(json.started_at ?? undefined);
           setEndedAtUnixMs(json.ended_at ?? undefined);
           setSttEngine(json.stt_engine ?? undefined);
           setLlmModel(json.llm_model ?? undefined);
-          if (json.template) setTemplate(json.template);
+          if (json.template && formatPickedFor.current !== meetingId) setTemplate(json.template);
           setSource(json.source ? { name: json.source, json: json.source_json ?? {} } : null);
         } catch (e) {
           if (cancelled || generationRef.current !== myGen) return;
-          if (e instanceof HttpError && e.status === 404) setError(`Meeting ${meetingId.slice(0, 8)} not found.`);
-          else if (e instanceof HttpError) setError(`Failed to load meeting (${e.status})`);
-          else setError(e instanceof Error ? e.message : "Failed to load meeting");
+          const gone = e instanceof HttpError && e.status === 404;
+          // It loaded before, so it was deleted since.
+          if (gone && opts?.force) setDeletedElsewhere(true);
+          else if (gone) setLoadError(`Meeting ${meetingId.slice(0, 8)} not found.`);
+          else if (e instanceof HttpError) setLoadError(`Failed to load meeting (${e.status})`);
+          else setLoadError(e instanceof Error ? e.message : "Failed to load meeting");
         }
       })();
       return () => {
         cancelled = true;
       };
     },
-    [meetingId, token, qc],
+    [meetingId, token, qc, setDeletedElsewhere],
   );
 
   useEffect(() => {
@@ -302,24 +340,18 @@ export function MeetingPost() {
     }
   }, [enrichedMd]);
 
-  const meetingIdForSaveRef = useRef(meetingId);
-  meetingIdForSaveRef.current = meetingId;
-  const notesMdRef = useRef(notesMd);
-  notesMdRef.current = notesMd;
-  const lastSavedNotesRef = useRef<string | undefined>(undefined);
-  // Autosave persists only user-produced notes. The Enhanced document is read-only.
-  const notesEditedRef = useRef(false);
-
   const flushDocuments = useCallback(async () => {
     const id = meetingIdForSaveRef.current;
-    if (!id) return;
+    if (!id) return true;
     const notes = notesMdRef.current;
-    if (!notesEditedRef.current || notes === lastSavedNotesRef.current) return;
+    if (!notesEditedRef.current || notes === lastSavedNotesRef.current) return true;
     try {
       await meetingsApi.patch(id, { notes_md: notes });
       lastSavedNotesRef.current = notes;
+      return true;
     } catch {
       // Best-effort — a later autosave tick or the next unmount retries.
+      return false;
     }
   }, []);
 
@@ -341,11 +373,23 @@ export function MeetingPost() {
   const refetchPrevious = useCallback(() => {
     if (meetingId) void qc.invalidateQueries({ queryKey: previousEnhanceKey(meetingId) });
   }, [qc, meetingId]);
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const dockRecap = stateShape.dockRecap;
   const handleEnhanced = useCallback((response: EnhanceResponse) => {
+    // The history entry keeps End's enhance request through a reload, which must not send it again once an enhance succeeded.
+    // A reload before then drops the request, so it sends it again.
+    if (autoEnhance && mountedRef.current) navigate(".", { replace: true, preventScrollReset: true, state: { dockRecap } });
     // Drop any in-flight GET result that would overwrite this.
     generationRef.current += 1;
     setEnrichedMd(response.enriched_md);
     if (response.llm_model) setLlmModel(response.llm_model);
+    formatPickedFor.current = null;
     if (response.template) setTemplate(response.template);
     setActiveDocument(response.kept_snapshots ? "notes" : "enhanced");
     setPreviewHold(null);
@@ -353,11 +397,18 @@ export function MeetingPost() {
     refetchPrevious();
     // Brings in the title suggestions the enhance stored, here and on the Library's cards.
     void qc.invalidateQueries({ queryKey: meetingsKey });
-  }, [qc, refetchPrevious]);
+    // The first load was dropped above, and the notes stay read-only until one lands.
+    if (lastSavedNotesRef.current === undefined && (!response.too_short || response.kept_snapshots)) loadMeeting({ force: true });
+  }, [qc, refetchPrevious, loadMeeting, autoEnhance, navigate, dockRecap]);
   const handleEditorChange = useCallback((markdown: string) => {
     notesEditedRef.current = true;
+    notesMdRef.current = markdown;
     setNotesMd(markdown);
   }, []);
+  const pickFormat = useCallback((id: string) => {
+    formatPickedFor.current = meetingId;
+    setTemplate(id);
+  }, [meetingId]);
   const handleEnhancing = useCallback((busy: boolean) => {
     setEnhancing(busy);
   }, []);
@@ -381,6 +432,20 @@ export function MeetingPost() {
     loadMeeting({ force: true });
     refetchPrevious();
   }, [ws.phase, loadMeeting, refetchPrevious]);
+
+  const [pullWaiting, setPullWaiting] = useState(false);
+  usePulledMeeting(meetingId, (change) => {
+    // An unknown change is settled by the load below.
+    if (change === "deleted") deletionsRef.current += 1;
+    if (change !== "unknown") setDeletedElsewhere(change === "deleted");
+    setPullWaiting(change !== "deleted");
+  });
+  // Waits for a running enhance, whose result would drop this load and leave the old notes in the editor.
+  useEffect(() => {
+    if (!pullWaiting || bannerVisible) return;
+    setPullWaiting(false);
+    loadMeeting({ force: true });
+  }, [pullWaiting, bannerVisible, loadMeeting]);
 
   // StrictMode-safe via a ref.
   const autoEnhanceStartedRef = useRef(false);
@@ -423,6 +488,7 @@ export function MeetingPost() {
           // Set alongside, so the editor never paints the discarded version for a frame.
           setLiveEnrichedMarkdown(m.enriched_md ?? "");
           setLlmModel(m.llm_model ?? undefined);
+          formatPickedFor.current = null;
           setTemplate(m.template ?? AUTO_TEMPLATE);
           void qc.invalidateQueries({ queryKey: meetingsKey });
         } else {
@@ -575,7 +641,7 @@ export function MeetingPost() {
           <StarButton id={meetingId} starred={starred ?? false} disabled={starred === undefined} />
         )}
         {token && (
-          <Slot of={slots.noteFormat} value={template} onChange={setTemplate} disabled={bannerVisible} />
+          <Slot of={slots.noteFormat} value={template} onChange={pickFormat} disabled={bannerVisible} />
         )}
         {token && (
           <ReEnhanceButton
@@ -589,6 +655,7 @@ export function MeetingPost() {
             confirmMessage={
               source ? `This replaces the notes imported from ${importedFrom(source.name)}.` : undefined
             }
+            saveNotes={flushDocuments}
             onEnhanced={handleEnhanced}
             onEnhancing={handleEnhancing}
             onError={handleError}
@@ -659,7 +726,7 @@ export function MeetingPost() {
           />
         )}
 
-        {error && (
+        {(deletedElsewhere || error) && (
           <div
             role="alert"
             className="rounded-card px-4 py-3 text-ui mb-4"
@@ -669,7 +736,7 @@ export function MeetingPost() {
               border: `1px solid ${STRAW}`,
             }}
           >
-            {error}
+            {deletedElsewhere ? DELETED_ELSEWHERE : error}
           </div>
         )}
 
@@ -693,7 +760,7 @@ export function MeetingPost() {
                     (preview ?? (viewingPrevious ? previous.enriched_md : liveEnrichedMarkdown))
                   : notesMd
               }
-              editable={activeDocument === "notes"}
+              editable={activeDocument === "notes" && notesLoaded && !deletedElsewhere}
               streaming={activeDocument === "enhanced" && preview != null}
               renderDecorations={!bannerVisible && slots.meetingDecorations.length
                 ? (editor) => <Slot of={slots.meetingDecorations} key={meetingId} editor={editor} meetingId={meetingId} />

@@ -42,12 +42,35 @@ pub fn merge_notes(
     transcript_json: &str,
 ) -> anyhow::Result<MergedDoc> {
     let user_blocks = ast::parse(user_md);
-    let enriched_blocks = ast::parse(enriched_md);
+    let typed_blocks = ast::parse_source(user_md);
+    let enriched_blocks = ast::parse(&bullet_lines_with_details(enriched_md));
     let transcript: Vec<TranscriptSegment> =
         serde_json::from_str(transcript_json).unwrap_or_default();
 
-    let merged = diff::merge(&user_blocks, &enriched_blocks, &transcript);
+    let merged = diff::merge(&user_blocks, &typed_blocks, &enriched_blocks, &transcript);
     Ok(MergedDoc { blocks: merged })
+}
+
+/// A plain line with details indented under it is a headline without its marker.
+/// Unmarked, the details would read as a list of their own, which never folds.
+pub(crate) fn bullet_lines_with_details(md: &str) -> String {
+    let lines: Vec<&str> = md.lines().collect();
+    let mut out = String::with_capacity(md.len() + 16);
+    let mut in_fence = false;
+    for (i, line) in lines.iter().enumerate() {
+        in_fence ^= line.trim_start().starts_with("```");
+        let plain = !in_fence
+            && line.starts_with(|c: char| c.is_alphanumeric() || "[$\"'(".contains(c))
+            && !line.starts_with(|c: char| c.is_ascii_digit() && line.contains(". "));
+        let next = || lines[i + 1..].iter().find(|l| !l.trim().is_empty());
+        if plain && next().is_some_and(|l| l.starts_with("  ") && l.trim_start().starts_with("- "))
+        {
+            out.push_str("- ");
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -521,6 +521,56 @@ html, body {
   margin: 0;
 }
 
+/* A chevron stands in for the bullet of a headline whose details fold, see editor/foldDetails.ts. */
+.yogurt-editor .ProseMirror li.has-details {
+  position: relative;
+  list-style: none;
+}
+.details-toggle {
+  position: absolute;
+  left: -1.6em;
+  top: 0.05em;
+  width: 1.5em;
+  height: 1.5em;
+  border-radius: var(--radius-chip);
+  color: var(--color-mut);
+  cursor: pointer;
+}
+.details-toggle::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 0.4em;
+  height: 0.4em;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateX(-15%) rotate(-45deg);
+}
+.details-toggle[aria-expanded="true"]::before {
+  transform: translateY(-15%) rotate(45deg);
+}
+.details-toggle:hover {
+  background: var(--color-line);
+  color: var(--color-ink);
+}
+.yogurt-editor .ProseMirror li.has-details > :is(ul, ol)[hidden] {
+  margin: 0;
+}
+.details-all {
+  font-size: 13px;
+  color: var(--color-mut);
+  cursor: pointer;
+}
+.details-all:hover {
+  color: var(--color-ink);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .details-toggle[aria-expanded="true"] ~ :is(ul, ol) {
+    animation: fade-up 180ms var(--ease-pop);
+  }
+}
+
 .yogurt-editor .ProseMirror h1,
 .yogurt-editor .ProseMirror h2,
 .yogurt-editor .ProseMirror h3 {

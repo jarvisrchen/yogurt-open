@@ -72,6 +72,16 @@ describe("markdown bridge", () => {
     expect(back).toContain("1. second");
   });
 
+  it("shows code in merged notes as typed, and leaves raw notes alone", () => {
+    const code = "- run `x&lt;y &amp;&amp; z`\n\n```\nif (a&lt;b) &amp;lt;\n```\n";
+    const merged = markdownToHtml(code, true);
+    expect(merged).toContain("<code>x&lt;y &amp;&amp; z</code>");
+    expect(merged).toContain("if (a&lt;b) &amp;lt;");
+    expect(markdownToHtml(code)).toContain("<code>x&amp;lt;y &amp;amp;&amp;amp; z</code>");
+    const hostile = markdownToHtml("`&lt;img src=x onerror=1&gt;` ` &lt;img src=x&gt;", true);
+    expect(hostile).not.toContain("<img");
+  });
+
   it("formats seconds as MM:SS zero-padded", () => {
     expect(formatTs(0)).toBe("00:00");
     expect(formatTs(5)).toBe("00:05");

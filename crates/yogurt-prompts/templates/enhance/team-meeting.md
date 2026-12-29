@@ -5,7 +5,7 @@ when: a recurring group meeting - announcements, agenda items, planning, retrosp
 - Organizational news, dates, and anything the whole group needs to know.
 
 ## Topics
-- One bullet per agenda item, with sub-bullets for the points made.
+- Group related agenda items by topic and summarize the key outcomes.
 
 ## Decisions
 - What was decided and by whom.

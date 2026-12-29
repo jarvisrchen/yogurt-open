@@ -24,6 +24,102 @@ fn it_renders_enhance_with_notes_and_transcript() {
 }
 
 #[test]
+fn enhance_caps_headlines_but_not_details_actions_or_user_notes() {
+    let prompts = Prompts::load(Mode::Release).unwrap();
+    let notes = (1..=20)
+        .map(|i| format!("- Note {i}\n"))
+        .collect::<String>();
+    for template in [None, Some("team-meeting")] {
+        let out = prompts
+            .render_enhance(&EnhanceCtx {
+                notes: &notes,
+                transcript: r#"[{"ts_ms":5400000,"channel":"me","text":"Priya owns the launch."}]"#,
+                template,
+                suggest_titles: false,
+            })
+            .unwrap();
+        assert!(out.contains("[90:00] Priya owns the launch."));
+        assert!(out.contains("about 5 new headline bullets"));
+        assert!(out.contains("Details, action items, and the user's own lines do not count"));
+        assert!(out.contains(&notes));
+        assert!(!out.contains("One bullet per"));
+        assert!(!out.contains("about 0 minutes"));
+    }
+}
+
+fn enhance(transcript: serde_json::Value) -> String {
+    Prompts::load(Mode::Release)
+        .unwrap()
+        .render_enhance(&EnhanceCtx {
+            notes: "",
+            transcript: &transcript.to_string(),
+            template: None,
+            suggest_titles: false,
+        })
+        .unwrap()
+}
+
+#[test]
+fn enhance_headline_budget_follows_how_much_was_said() {
+    for (words, budget) in [(10, 5), (1_800, 5), (3_600, 10), (6_000, 17), (20_000, 20)] {
+        let out = enhance(serde_json::json!([
+            {"ts_ms": 0, "channel": "them", "text": vec!["word"; words].join(" ")},
+            {"ts_ms": 9_000_000, "channel": "system", "text": "[stt overloaded, many words that nobody said]"},
+        ]));
+        assert!(
+            out.contains(&format!("about {budget} new headline bullets")),
+            "{words} words: expected {budget}"
+        );
+    }
+}
+
+#[test]
+fn a_meeting_heard_by_one_microphone_names_no_speaker() {
+    let long = vec!["word"; 100].join(" ");
+    let seg = |channel: &str, text: &str| serde_json::json!({"ts_ms": 5000, "channel": channel, "text": text});
+    for (segs, one_microphone) in [
+        (vec![seg("me", &long)], true),
+        // The phone records a room as `them`.
+        (vec![seg("them", &long)], true),
+        // A stray word on the silent channel does not make a call.
+        (vec![seg("me", &long), seg("them", "Okay.")], true),
+        (
+            vec![
+                seg("me", &long),
+                seg("them", "Sure, that works for me, send it over."),
+            ],
+            false,
+        ),
+        // A call the user mostly listened to.
+        (
+            vec![seg("them", &long), seg("me", "I will send it.")],
+            false,
+        ),
+        // An import that names its speakers.
+        (
+            vec![
+                seg("them", "Dana: I will send the contract"),
+                seg("them", "Omar: I will call the city"),
+            ],
+            false,
+        ),
+    ] {
+        let out = enhance(serde_json::json!(segs));
+        assert_eq!(
+            out.contains("One microphone recorded everyone"),
+            one_microphone
+        );
+        assert_eq!(out.contains("`me` is the user"), !one_microphone);
+        assert_eq!(
+            out.contains("[00:05] me: ") || out.contains("[00:05] them: "),
+            !one_microphone,
+            "{out}"
+        );
+        assert!(!out.contains("{owners}") && !out.contains("{speakers}"));
+    }
+}
+
+#[test]
 fn it_serves_chat_system_unmodified() {
     let p = Prompts::load(Mode::Release).expect("load");
     let s = p.chat_system().expect("read");

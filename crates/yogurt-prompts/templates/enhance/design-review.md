@@ -5,7 +5,7 @@ when: a proposal, RFC, architecture, or UI design is presented and critiqued
 - What was presented and the problem it solves, in one or two bullets.
 
 ## Feedback
-- Each concern or suggestion raised, who raised it, and how it was answered.
+- The main concerns, who raised them, and how they were answered.
 
 ## Decisions
 - Approved, revise, or rejected - with any conditions attached.

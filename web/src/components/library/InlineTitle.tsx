@@ -17,21 +17,20 @@ export function InlineTitle({ id, title, startedAt, className, viewTransitionNam
   const { name, date } = splitTitle(title, startedAt);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(name);
+  // A rename from another Mac can land mid-edit, so an untouched draft must not put the old name back.
+  const openedAs = useRef(name);
   const ref = useRef<HTMLInputElement>(null);
   const update = useUpdateMeetingTitle();
-
-  useEffect(() => {
-    setDraft(name);
-  }, [name]);
 
   useEffect(() => {
     if (editing) ref.current?.select();
   }, [editing]);
 
   const commit = () => {
+    setEditing(false);
+    if (draft === openedAs.current) return;
     const next = withName(title, startedAt, draft.trim() || (date ? "Meeting" : "Untitled meeting"));
     if (next !== title) update.mutate({ id, title: next });
-    setEditing(false);
   };
 
   if (!editing) {
@@ -43,6 +42,8 @@ export function InlineTitle({ id, title, startedAt, className, viewTransitionNam
         onDoubleClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
+          openedAs.current = name;
+          setDraft(name);
           setEditing(true);
         }}
         title="Double-click to rename"
@@ -65,7 +66,6 @@ export function InlineTitle({ id, title, startedAt, className, viewTransitionNam
           e.preventDefault();
           commit();
         } else if (e.key === "Escape") {
-          setDraft(name);
           setEditing(false);
         }
       }}

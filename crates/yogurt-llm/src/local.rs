@@ -245,6 +245,7 @@ fn chat(
                 .send(Ok(ChatChunk {
                     delta,
                     done: false,
+                    truncated: false,
                     usage: None,
                 }))
                 .is_err()
@@ -259,6 +260,7 @@ fn chat(
     let _ = out.send(Ok(ChatChunk {
         delta: text.rest(),
         done: true,
+        truncated: false,
         usage: None,
     }));
     Ok(())

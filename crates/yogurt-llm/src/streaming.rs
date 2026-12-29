@@ -82,15 +82,20 @@ pub(crate) async fn stream(
         let chunk: types::OpenAiStreamChunk =
             serde_json::from_str(&ev.data).map_err(|e| anyhow!("invalid chunk JSON: {e}"))?;
         let usage = chunk.usage;
-        let (delta, done) = match chunk.choices.into_iter().next() {
+        let (delta, finish) = match chunk.choices.into_iter().next() {
             Some(choice) => (
                 choice.delta.content.unwrap_or_default(),
-                choice.finish_reason.is_some(),
+                choice.finish_reason,
             ),
             // Heartbeat or metadata-only frame: empty mid-stream chunk so the caller can tick its activity timer.
-            None => (String::new(), false),
+            None => (String::new(), None),
         };
-        Ok(ChatChunk { delta, done, usage })
+        Ok(ChatChunk {
+            delta,
+            done: finish.is_some(),
+            truncated: finish.as_deref() == Some("length"),
+            usage,
+        })
     });
 
     // Stateful so a tag split across chunk boundaries is still stripped.

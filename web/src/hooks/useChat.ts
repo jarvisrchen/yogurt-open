@@ -4,6 +4,7 @@ import {
   fetchChatHistory,
   postChatMessage,
 } from "../lib/api";
+import { usePulledMeeting } from "../lib/pulledMeeting";
 
 export interface UseChatResult {
   messages: ChatMessage[];
@@ -57,6 +58,23 @@ export function useChat(
       cancelled = true;
     };
   }, [meetingId, token]);
+
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+  usePulledMeeting(meetingId, (change) => {
+    if (change === "deleted" || !meetingId || !token || streamingIdRef.current) return;
+    const before = messagesRef.current;
+    // A question still being sent is not in the history yet.
+    if (before.at(-1)?.role === "user") return;
+    fetchChatHistory(meetingId, token).then(
+      (rows) => {
+        // The history of a deleted meeting reads as empty, and its chat stays on screen to copy.
+        if (change === "unknown" && rows.length === 0) return;
+        setMessages((now) => (now === before ? rows : now));
+      },
+      () => {},
+    );
+  });
 
   useEffect(() => {
     if (!meetingId || !token) return;

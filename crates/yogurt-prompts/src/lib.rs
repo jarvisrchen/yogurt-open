@@ -7,7 +7,7 @@ pub mod thinking;
 pub use ctx::EnhanceCtx;
 
 use anyhow::{bail, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use tinytemplate::TinyTemplate;
@@ -126,6 +126,20 @@ impl Prompts {
     /// `None` renders every format with an instruction to pick one, `Some(id)` renders just that one.
     /// An unknown id is an error, since callers validate against [`TEMPLATE_IDS`] first.
     pub fn render_enhance(&self, ctx: &EnhanceCtx<'_>) -> Result<String> {
+        self.render_enhance_with_transcript(ctx, compact_transcript(ctx.transcript))
+    }
+
+    /// Like [`Self::render_enhance`], keeping `ctx.transcript` uncompacted so the deterministic
+    /// fallback mock preserves original segment boundaries.
+    pub fn render_enhance_raw(&self, ctx: &EnhanceCtx<'_>) -> Result<String> {
+        self.render_enhance_with_transcript(ctx, ctx.transcript.to_string())
+    }
+
+    fn render_enhance_with_transcript(
+        &self,
+        ctx: &EnhanceCtx<'_>,
+        transcript: String,
+    ) -> Result<String> {
         let format = match ctx.template {
             Some(id) => {
                 let t = self
@@ -159,17 +173,28 @@ impl Prompts {
         #[derive(Serialize)]
         struct Full<'a> {
             notes: &'a str,
-            transcript: &'a str,
+            transcript: String,
             format: String,
+            max_bullets: usize,
+            owners: &'static str,
+            speakers: &'static str,
         }
         let raw = self.read("enhance.md")?;
+        let max_bullets = headline_budget(ctx.transcript);
+        let (owners, speakers) = match one_microphone(ctx.transcript) {
+            true => (OWNERS_ONE_MICROPHONE, SPEAKERS_ONE_MICROPHONE),
+            false => (OWNERS_LABELLED, SPEAKERS_LABELLED),
+        };
         render(
             &raw,
             "enhance",
             &Full {
                 notes: ctx.notes,
-                transcript: ctx.transcript,
+                transcript,
                 format,
+                max_bullets,
+                owners,
+                speakers,
             },
         )
     }
@@ -505,12 +530,186 @@ fn render<S: Serialize>(template: &str, name: &str, ctx: &S) -> Result<String> {
     Ok(tt.render(name, ctx)?)
 }
 
+/// True when a transcript segment carries speech rather than whitespace or a synthetic `[stt ...]` status line.
+pub fn is_speech_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    !trimmed.is_empty() && !trimmed.starts_with("[stt ")
+}
+
+const OWNERS_LABELLED: &str = r#""I'll send it" on a `me` line is `Me`. "I'll send it" on a `them` line is the other speaker, by name when the transcript gives it. "Can you send it?" belongs to the person asked. Leave out an owner or a date nobody stated."#;
+
+const SPEAKERS_LABELLED: &str = r#"(lines are `[mm:ss] speaker: text`). `me` is the user and `them` is everyone else on the call. A name that `me` greets or addresses belongs to `them`, never to the user, so what `me` promises is owned by `Me` and never by that name. What a `them` line says about its speaker's own life, job, or plans is about that person, never about the user. Never write "the user" or "them" in the notes."#;
+
+/// Asking the model to work out who is speaking first made it guess wrong and repeat the guess, so these tell it to leave the person out.
+const OWNERS_ONE_MICROPHONE: &str = r#"This recording has no speaker labels, so "I'll send it" and "can you send it?" do not tell you who. Write those tasks bare, starting with the verb: `Send the door sizes by Friday`. Put an owner in front only when the words themselves pair that person with that task (`Dan will call the city` -> `Dan: call the city`). Never work out an owner from someone's role or trade, and never write `Me`. An open question or a missing detail is not a task. Leave out a date nobody stated."#;
+
+const SPEAKERS_ONE_MICROPHONE: &str = r#"(lines are `[mm:ss] text`). One microphone recorded everyone, so nothing says who is speaking, the speaker can change inside a line, and "I", "my", "we" and "you" can be anyone. A name said in a line is usually the person being spoken to, not the speaker. So write what was said, not who said it: `Elevations coming today`, not `The contractor will send the elevations`, and `The machine arrives Saturday`, not `The owner is bringing his machine`. Name a person only when the words themselves tie that person to the fact. NEVER write "the user" or "the speaker":"#;
+
+/// The speech in a transcript as `(from the microphone, text)`, or `None` when it is not segment JSON.
+fn speech(transcript_json: &str) -> Option<Vec<(bool, String)>> {
+    #[derive(Deserialize)]
+    struct Seg {
+        #[serde(default)]
+        channel: String,
+        text: String,
+    }
+    let segs = serde_json::from_str::<Vec<Seg>>(transcript_json).ok()?;
+    let speech = segs.into_iter().filter(|s| is_speech_text(&s.text));
+    Some(speech.map(|s| (is_me(&s.channel), s.text)).collect())
+}
+
+fn is_me(channel: &str) -> bool {
+    matches!(channel, "me" | "mic")
+}
+
+/// True when one microphone heard the whole meeting, so `me` and `them` do not say who spoke: a room is all `me` on the Mac and all `them` on the phone.
+/// The Mac's silent `them` channel often holds a stray word, so a share under 5% counts as silent.
+/// A quiet `me` beside a loud `them` is a call the user mostly listened to, and an import can name its speakers in the text.
+pub fn one_microphone(transcript_json: &str) -> bool {
+    let speech = speech(transcript_json).unwrap_or_default();
+    let total: usize = speech.iter().map(|(_, t)| t.len()).sum();
+    let me: usize = speech.iter().filter(|s| s.0).map(|(_, t)| t.len()).sum();
+    let named = speech.iter().filter(|(_, t)| starts_with_a_name(t)).count();
+    total > 0 && (me == 0 || (total - me) * 20 < total) && named * 2 <= speech.len()
+}
+
+/// `Dana: I'll send it`, as imports with speaker names write a line.
+fn starts_with_a_name(text: &str) -> bool {
+    text.split_once(": ").is_some_and(|(name, _)| {
+        name.len() <= 40
+            && name.starts_with(char::is_uppercase)
+            && !name.contains(['.', '?', '!', ','])
+    })
+}
+
+/// How many new headlines enhance aims for, by how much was said: a quiet hour has less to report than a busy one.
+/// Computed here because non-thinking models ignore a length table they must apply themselves.
+fn headline_budget(transcript_json: &str) -> usize {
+    // About 350 English words. Bytes, because some languages put no spaces between words.
+    const BYTES_PER_HEADLINE: usize = 1_750;
+    let bytes = match speech(transcript_json) {
+        Some(speech) => speech.iter().map(|(_, t)| t.len()).sum(),
+        None => transcript_json.len(),
+    };
+    (bytes / BYTES_PER_HEADLINE).clamp(5, 20)
+}
+
+/// Turns `[{ts_ms, channel, text}]` into compact `[mm:ss] speaker: text` turns for the enhance prompt.
+/// Consecutive segments from the same speaker within 10 s coalesce into one turn up to ~1,200 bytes so long
+/// meetings drop JSON scaffolding and repeated speaker prefixes without losing words.
+/// A one-microphone meeting gets `[mm:ss] text`, since its labels would be wrong.
+/// Non-JSON inputs pass through verbatim.
+pub fn compact_transcript(transcript_json: &str) -> String {
+    const COALESCE_GAP_MS: u64 = 10_000;
+    const MAX_TURN_BYTES: usize = 1_200;
+
+    #[derive(Deserialize)]
+    struct Seg {
+        ts_ms: u64,
+        channel: String,
+        text: String,
+    }
+
+    let Ok(segs) = serde_json::from_str::<Vec<Seg>>(transcript_json) else {
+        return transcript_json.to_string();
+    };
+
+    let labelled = !one_microphone(transcript_json);
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur_speaker: Option<&'static str> = None;
+    let mut cur_start_ms: u64 = 0;
+    let mut last_ts_ms: u64 = 0;
+    let mut cur_text = String::new();
+
+    let flush = |lines: &mut Vec<String>, speaker: &str, start_ms: u64, text: &mut String| {
+        if text.is_empty() {
+            return;
+        }
+        let total_s = start_ms / 1000;
+        lines.push(format!(
+            "[{:02}:{:02}] {speaker}{text}",
+            total_s / 60,
+            total_s % 60
+        ));
+        text.clear();
+    };
+
+    for seg in segs {
+        if !is_speech_text(&seg.text) {
+            continue;
+        }
+        let text = seg.text.trim();
+        let speaker = match is_me(&seg.channel) {
+            _ if !labelled => "",
+            true => "me: ",
+            false => "them: ",
+        };
+        let can_merge = cur_speaker == Some(speaker)
+            && seg.ts_ms >= last_ts_ms
+            && seg.ts_ms - last_ts_ms <= COALESCE_GAP_MS
+            && cur_text.len() + 1 + text.len() <= MAX_TURN_BYTES;
+        if can_merge {
+            cur_text.push(' ');
+            cur_text.push_str(text);
+            last_ts_ms = seg.ts_ms;
+        } else {
+            if let Some(prev) = cur_speaker {
+                flush(&mut lines, prev, cur_start_ms, &mut cur_text);
+            }
+            cur_speaker = Some(speaker);
+            cur_start_ms = seg.ts_ms;
+            last_ts_ms = seg.ts_ms;
+            cur_text.push_str(text);
+        }
+    }
+    if let Some(prev) = cur_speaker {
+        flush(&mut lines, prev, cur_start_ms, &mut cur_text);
+    }
+
+    if lines.is_empty() {
+        return "(empty)".to_string();
+    }
+    lines.join("\n")
+}
+
 /// List prices for the Voice cleanup models. In `templates/` because the Android app bundles that folder too, so both read one table.
 pub const CLEANUP_PRICES: &str = include_str!("../templates/cleanup-prices.json");
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_voice_cleanup, split_header, split_template_line, Mode, Prompts};
+    use super::{
+        compact_transcript, parse_voice_cleanup, split_header, split_template_line, Mode, Prompts,
+    };
+
+    #[test]
+    fn compact_transcript_coalesces_same_speaker_turns_and_drops_status_lines() {
+        let json = serde_json::json!([
+            {"ts_ms": 5000, "channel": "mic", "text": "First sentence."},
+            {"ts_ms": 9000, "channel": "me", "text": "Second sentence."},
+            {"ts_ms": 11000, "channel": "system", "text": "[stt overloaded, transcript may be lossy]"},
+            {"ts_ms": 12000, "channel": "them", "text": "Reply here."},
+            {"ts_ms": 60000, "channel": "them", "text": "After a long pause."},
+        ])
+        .to_string();
+        assert_eq!(
+            compact_transcript(&json),
+            "[00:05] me: First sentence. Second sentence.\n[00:12] them: Reply here.\n[01:00] them: After a long pause."
+        );
+        assert_eq!(compact_transcript("[]"), "(empty)");
+        assert_eq!(compact_transcript("plain text"), "plain text");
+
+        // A backwards timestamp jump (e.g. STT reconnect clock reset) must not merge into the earlier turn.
+        let reset = serde_json::json!([
+            {"ts_ms": 900_000, "channel": "them", "text": "Before reconnect."},
+            {"ts_ms": 2_000, "channel": "them", "text": "After reconnect."},
+            {"ts_ms": 30_000, "channel": "me", "text": "Welcome back."},
+        ])
+        .to_string();
+        assert_eq!(
+            compact_transcript(&reset),
+            "[15:00] them: Before reconnect.\n[00:02] them: After reconnect.\n[00:30] me: Welcome back."
+        );
+    }
 
     #[test]
     fn splits_marker_and_body() {

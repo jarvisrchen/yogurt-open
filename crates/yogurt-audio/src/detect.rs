@@ -50,7 +50,7 @@ const RULES: &[AppRule] = &[
     AppRule {
         bundle: "us.zoom.xos",
         label: "Zoom",
-        matches: |t| t.starts_with("Zoom Meeting") || t.starts_with("Zoom Webinar"),
+        matches: is_zoom_meeting_title,
     },
     // Verified live: the installed Meet app reports `com.google.Chrome.app.<hash>` and title
     // "Google Meet - Meet - wbj-wqgz-pju". The landing page and join-in-progress titles
@@ -115,6 +115,10 @@ fn has_meet_code(title: &str) -> bool {
         .any(is_meet_code)
 }
 
+fn is_zoom_meeting_title(t: &str) -> bool {
+    t.starts_with("Zoom Meeting") || t.starts_with("Zoom Webinar")
+}
+
 fn is_teams_meeting_title(t: &str) -> bool {
     t.contains("| Microsoft Teams") && (t.contains("Meeting") || t.contains("Call"))
 }
@@ -125,6 +129,19 @@ pub fn match_window(bundle_id: &str, title: &str) -> Option<&'static str> {
         .iter()
         .find(|r| bundle_matches(r.bundle, bundle_id) && (r.matches)(&title))
         .map(|r| r.label)
+}
+
+/// Adds Zoom and Teams in a browser. Detection leaves those out, because a recording linked to a browser tab can stop when the tab changes.
+/// Also adds the installed Meet app, whose title drops the meeting code to "Google Meet 🔊" while you present with sound.
+pub fn is_meeting_window(bundle_id: &str, title: &str) -> bool {
+    let browser = RULES
+        .iter()
+        .any(|r| r.label == "Google Meet" && bundle_matches(r.bundle, bundle_id));
+    let installed = browser && bundle_id.contains(".app.");
+    let title = norm(title);
+    match_window(bundle_id, &title).is_some()
+        || (browser && (is_zoom_meeting_title(&title) || is_teams_meeting_title(&title)))
+        || (installed && title.starts_with("Google Meet"))
 }
 
 /// Keys on the bundle id alone, and a rule bundle also matches its dotted children,
@@ -327,6 +344,40 @@ mod tests {
             ("com.apple.finder", "Downloads"),
         ] {
             assert_eq!(match_window(bundle, title), None, "{bundle} / {title}");
+        }
+    }
+
+    #[test]
+    fn the_snapshot_picker_also_suggests_zoom_and_teams_in_a_browser() {
+        use super::is_meeting_window;
+        for (bundle, title) in [
+            ("com.google.Chrome", "Zoom Meeting"),
+            ("com.apple.Safari", "Weekly sync | Microsoft Teams Meeting"),
+        ] {
+            assert!(is_meeting_window(bundle, title), "{bundle} / {title}");
+            assert_eq!(match_window(bundle, title), None, "{bundle} / {title}");
+        }
+        assert!(is_meeting_window("us.zoom.xos", "Zoom Meeting"));
+        assert!(is_meeting_window(
+            "com.google.Chrome",
+            "Meet - wbj-wqgz-pju"
+        ));
+        assert!(is_meeting_window(
+            "com.google.Chrome.app.kjgfgldnnfoeklkmfkjfagphfepbbdan",
+            "Google Meet 🔊"
+        ));
+        for (bundle, title) in [
+            ("us.zoom.xos", "Zoom Workplace"),
+            ("com.google.Chrome", "Chat | Microsoft Teams"),
+            ("com.tinyspeck.slackmacgap", "yogurt - Slack"),
+            ("com.apple.finder", "Zoom Meeting"),
+            ("com.google.Chrome", "Google Meet"),
+            (
+                "com.google.Chrome.app.fmgjjmmmlfnkbppncabfkddbjimcfncm",
+                "Gmail",
+            ),
+        ] {
+            assert!(!is_meeting_window(bundle, title), "{bundle} / {title}");
         }
     }
 

@@ -174,8 +174,10 @@ test("a page change, and a Library link with no remembered view, open at the top
   await page.route(/\/api\/meetings\/[0-9a-f-]+(\?|$)/, (r) =>
     r.fulfill({ json: { ...MEETING, notes_md: long, enriched_md: `## Notes\n\n${long}\n` } }),
   );
-  await page.evaluate(() => sessionStorage.clear());
+  // Cleared once the Library is gone, because a late scroll event there saves its view again.
   await page.goto(`/meeting/${MEETING.id}/post`);
+  await page.evaluate(() => sessionStorage.clear());
+  await page.reload();
   await expect(page.getByText("point 59")).toBeVisible();
   await bottom();
   expect(await y()).toBeGreaterThan(0);

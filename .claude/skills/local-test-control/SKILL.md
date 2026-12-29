@@ -22,7 +22,7 @@ Add `--help` to the prefix, or to any subcommand, for the full command list.
 ## Finding a meeting without a URL
 
 `ctl meeting search <word> --json` is full-text over title, notes, and transcript.
-Search one word (a person's name, a topic), since a phrase only matches that exact string.
+Every word must appear, in any order, so search only the few words that matter, and quote an exact phrase.
 `ctl meeting show last` is the most recent meeting.
 `ctl meeting list --json --limit N` is the newest N rows, each a summary with no notes or transcript.
 `ctl meeting summary <id>` reads a meeting's body.

@@ -283,6 +283,33 @@ describe("test connection", () => {
   });
 });
 
+describe("API key field and browser autofill", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("sits alone in its own form and saves on Enter", async () => {
+    renderSettings();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Add key" }));
+    const field = await screen.findByLabelText("API key for Minimax");
+    const form = field.closest("form");
+    expect(form).not.toBeNull();
+    expect(form!.querySelectorAll("input:not([type=password])")).toHaveLength(0);
+    expect(field).toHaveAttribute("autocomplete", "new-password");
+    expect(field).toHaveAttribute("data-1p-ignore");
+
+    fireEvent.change(field, { target: { value: "sk-enter-key" } });
+    fireEvent.submit(form!);
+    await waitFor(() => {
+      expect(settingsApi.setProviderKey).toHaveBeenCalledWith(
+        "01HYYYYYYYYYYYYYYYYYYYYYYY",
+        "sk-enter-key",
+      );
+    });
+  });
+});
+
 describe("API key live preview", () => {
   beforeEach(() => {
     vi.clearAllMocks();

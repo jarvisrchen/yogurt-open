@@ -49,7 +49,7 @@ pub struct Meeting {
     /// Where the meeting came from, such as "granola". `None` for a meeting recorded in yogurt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// The source's own id for the meeting. Unique together with `source`.
+    /// The source's own id for the meeting. Two Macs that each imported it make two meetings with the same one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_id: Option<String>,
     /// Display-only provenance: `{"owner":{"name","email"},"web_url","updated_at","imported_at"}`.
@@ -303,7 +303,7 @@ pub struct MeetingPatch {
 
 #[derive(Clone)]
 pub struct MeetingRepo {
-    db: Db,
+    pub(crate) db: Db,
 }
 
 impl MeetingRepo {
@@ -354,8 +354,8 @@ impl MeetingRepo {
                            (id, title, started_at, ended_at, notes_md, enriched_md, transcript_json,
                             starred, created_at, updated_at, source, source_id, source_json,
                             stt_engine, llm_model, template, title_suggestions)
-                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
-                       ON CONFLICT(source, source_id) WHERE source IS NOT NULL DO NOTHING"#,
+                       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15
+                       WHERE NOT EXISTS (SELECT 1 FROM meetings WHERE source = ?9 AND source_id = ?10)"#,
                     params![
                         m.id,
                         m.title,
@@ -380,6 +380,8 @@ impl MeetingRepo {
             if n == 0 {
                 return Ok(false);
             }
+            // A phone meeting can come back under an id deleted here, and the old deletion must not reach the new copy.
+            tx.execute("DELETE FROM cloud_deleted WHERE meeting_id = ?1", [&m.id])?;
             for l in &m.labels {
                 let (label, _) = labels::find_or_create_conn(&tx, &l.name, l.color.as_deref())?;
                 tx.execute(
@@ -417,12 +419,11 @@ impl MeetingRepo {
         })
     }
 
-    /// The id of the meeting imported from `source` as `source_id`, if any.
     pub fn id_for_source(&self, source: &str, source_id: &str) -> Result<Option<String>> {
         self.db.with_conn(|conn| -> Result<_> {
             Ok(conn
                 .query_row(
-                    "SELECT id FROM meetings WHERE source = ?1 AND source_id = ?2",
+                    "SELECT id FROM meetings WHERE source = ?1 AND source_id = ?2 ORDER BY created_at, id LIMIT 1",
                     [source, source_id],
                     |r| r.get(0),
                 )
@@ -541,15 +542,7 @@ impl MeetingRepo {
 
     /// `Ok(None)` for a missing row; the REST handler maps it to 404.
     pub fn get(&self, id: &str) -> Result<Option<Meeting>> {
-        self.db.with_conn(|conn| -> Result<Option<Meeting>> {
-            let mut stmt = conn.prepare_cached(SELECT_ALL_WHERE_ID)?;
-            let mut m = stmt.query_row(params![id], row_to_meeting).optional()?;
-            if let Some(m) = m.as_mut() {
-                let mut map = labels_for(conn, std::slice::from_ref(&m.id))?;
-                m.labels = map.remove(&m.id).unwrap_or_default();
-            }
-            Ok(m)
-        })
+        self.db.with_conn(|conn| get_conn(conn, id))
     }
 
     /// A page of meetings, newest first by `started_at` with `id` breaking ties so pages stay stable.
@@ -669,32 +662,26 @@ impl MeetingRepo {
             .ok_or_else(|| anyhow::anyhow!("patch: row vanished after update"))
     }
 
-    /// `(id, cloud_hash)` for every meeting.
-    pub fn cloud_hashes(&self) -> Result<Vec<(String, Option<String>)>> {
+    /// `(id, home, cloud_hash)` for every meeting. A `None` home is this Mac, and a `None` hash is not known to be in the Cloud.
+    #[allow(clippy::type_complexity)]
+    pub fn cloud_hashes(&self) -> Result<Vec<(String, Option<String>, Option<String>)>> {
         self.db.with_conn(|conn| -> Result<_> {
-            let mut stmt = conn.prepare_cached("SELECT id, cloud_hash FROM meetings")?;
-            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let mut stmt = conn
+                .prepare_cached("SELECT id, cloud_device, NULLIF(cloud_hash, ?1) FROM meetings")?;
+            let rows = stmt.query_map([crate::cloud_sync::UNCONFIRMED], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
     }
 
-    /// Leaves `updated_at` alone, since a push is not an edit.
-    pub fn set_cloud_hash(&self, id: &str, hash: &str) -> Result<()> {
-        self.db.with_conn(|conn| {
-            conn.execute(
-                "UPDATE meetings SET cloud_hash = ?2 WHERE id = ?1",
-                params![id, hash],
-            )
-        })?;
-        Ok(())
-    }
-
-    /// Changes whenever something a pushed bundle is built from, or the push state, changes. It reads counts and newest timestamps instead of every row.
+    /// Changes whenever something a pushed bundle is built from, or the push state, changes. It reads counts, hashes and newest timestamps instead of every body.
+    /// The hashes are in it whole because a pull can write a meeting without moving any count or newest timestamp.
     pub fn cloud_fingerprint(&self) -> Result<String> {
         self.db.with_conn(|conn| -> Result<_> {
             Ok(conn.query_row(
                 "SELECT \
-                   (SELECT count(*) || '/' || COALESCE(max(updated_at), 0) || '/' || count(cloud_hash) || '/' || COALESCE(sum(length(cloud_hash)), 0) FROM meetings), \
+                   (SELECT count(*) || '/' || COALESCE(max(updated_at), 0) || '/' || COALESCE(group_concat(COALESCE(cloud_hash, '-')), '') FROM meetings), \
                    (SELECT count(*) || '/' || COALESCE(max(created_at), 0) || '/' || COALESCE(sum(length(content)), 0) FROM chat_messages), \
                    (SELECT count(*) || '/' || COALESCE(max(updated_at), 0) FROM labels), \
                    (SELECT count(*) FROM meeting_labels), \
@@ -714,45 +701,37 @@ impl MeetingRepo {
         })
     }
 
-    /// Called on connect and disconnect, so a new cloud gets a full push. Pending deletions go too.
-    pub fn clear_cloud_hashes(&self) -> Result<()> {
+    /// Called on connect and disconnect, so this Mac's own meetings upload again under its new device id. Pending deletions go too.
+    /// Copies of other Macs' meetings keep their home, or a reconnect would upload them as this one's.
+    /// `own` is the device id being disconnected, which a separation cut off halfway leaves as the home of this Mac's own.
+    pub fn clear_cloud_hashes(&self, own: Option<&str>) -> Result<()> {
         self.db.with_conn(|conn| {
-            conn.execute_batch("UPDATE meetings SET cloud_hash = NULL; DELETE FROM cloud_deleted;")
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
+                "UPDATE meetings SET cloud_device = NULL, cloud_hash = NULL, cloud_seq = NULL \
+                 WHERE cloud_device IS NULL OR cloud_device = ?1",
+                [own],
+            )?;
+            tx.execute("DELETE FROM cloud_deleted", [])?;
+            tx.commit()
         })?;
-        Ok(())
-    }
-
-    /// Ids of meetings that were pushed and then deleted here, so the cloud has not heard of the deletion yet.
-    pub fn cloud_tombstones(&self) -> Result<Vec<String>> {
-        self.db.with_conn(|conn| -> Result<_> {
-            let mut stmt = conn.prepare_cached("SELECT meeting_id FROM cloud_deleted")?;
-            let rows = stmt.query_map([], |r| r.get(0))?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-        })
-    }
-
-    /// Called after a pass that sent the deletion markers.
-    pub fn clear_cloud_tombstones(&self) -> Result<()> {
-        self.db
-            .with_conn(|conn| conn.execute("DELETE FROM cloud_deleted", []))?;
         Ok(())
     }
 
     /// The document pushed to Yogurt Cloud, `None` for an unknown id. See [`bundle_value`].
     pub fn meeting_bundle(&self, id: &str) -> Result<Option<serde_json::Value>> {
-        let Some(m) = self.get(id)? else {
-            return Ok(None);
-        };
-        let chat = self.db.list_chat_messages(id)?;
-        Ok(Some(bundle_value(&m, &chat)))
+        self.db.with_conn(|conn| {
+            get_conn(conn, id)?
+                .map(|m| bundle_conn(conn, &m))
+                .transpose()
+        })
     }
 
     /// FTS5 keyword search across title + notes_md + transcript_text, one page at a time.
     ///
     /// Empty or whitespace-only `query` short-circuits to [`Self::list_page`]; the Library UI relies on this when the search pill is cleared.
     ///
-    /// The query is wrapped as `"<sanitized>"*`, a single prefix-matched phrase, with embedded `"` doubled (FTS5 quoting).
-    /// That keeps FTS5 operators (`OR`, `NEAR`, column filters) out: typing `notes:foo` searches the literal string.
+    /// A meeting matches when it has every word, in any order, and every `"quoted phrase"`.
     ///
     /// Newest first, as [`Self::list_page`] orders, since the Library groups the page under day headers.
     /// A date-shaped query ("10/6/26") also matches every meeting that started that local day.
@@ -767,7 +746,7 @@ impl MeetingRepo {
         if trimmed.is_empty() {
             return self.list_page(filter, limit, offset);
         }
-        let match_expr = format!("\"{}\"*", trimmed.replace('"', "\"\""));
+        let match_expr = match_every_term(trimmed);
         let day = parse_short_date(trimmed).and_then(local_day_bounds_ms);
         let (day_start, day_end) = (day.map(|d| d.0), day.map(|d| d.1));
         const ON_DAY: &str = "(m.started_at >= :ds AND m.started_at < :de)";
@@ -894,6 +873,25 @@ impl MeetingRepo {
     }
 }
 
+/// Every term is quoted, which keeps FTS5 operators (`OR`, `NEAR`, column filters) out: typing `notes:foo` searches the literal string.
+fn match_every_term(query: &str) -> String {
+    let query = query.replace(['\u{201c}', '\u{201d}'], "\"");
+    let mut terms = Vec::new();
+    for (i, part) in query.split('"').enumerate() {
+        if i % 2 == 0 {
+            terms.extend(part.split_whitespace().map(|w| format!("\"{w}\"")));
+        } else {
+            terms.push(format!("\"{part}\""));
+        }
+    }
+    let mut expr = terms.join(" ");
+    let ends_in_closed_quote = query.ends_with('"') && query.matches('"').count().is_multiple_of(2);
+    if !ends_in_closed_quote {
+        expr.push('*');
+    }
+    expr
+}
+
 /// `M/D/YY` in local time ("10/6/26"), the date format the user types
 /// into titles and search.
 /// A title yogurt picked rather than the user: `Meeting <M/D/YY>` or `Untitled meeting`.
@@ -942,6 +940,7 @@ fn local_day_bounds_ms(d: NaiveDate) -> Option<(i64, i64)> {
 
 /// `{"v":1,"meeting":...,"chat":[...]}`. The hash of this document decides whether a meeting is pushed again, so it carries content only.
 /// `updated_at` and each label's `position` and `updated_at` are left out because reordering labels or tagging another meeting must not change this meeting's hash.
+/// A label's `renamed_at` is there only once it was renamed, so other meetings hash as before.
 pub fn bundle_value(m: &Meeting, chat: &[crate::chat::ChatMessage]) -> serde_json::Value {
     use serde_json::json;
     let mut meeting = serde_json::to_value(m).expect("Meeting serializes");
@@ -951,7 +950,13 @@ pub fn bundle_value(m: &Meeting, chat: &[crate::chat::ChatMessage]) -> serde_jso
         "labels".into(),
         m.labels
             .iter()
-            .map(|l| json!({ "id": l.id, "name": l.name, "color": l.color }))
+            .map(|l| {
+                let mut label = json!({ "id": l.id, "name": l.name, "color": l.color });
+                if l.renamed_at > 0 {
+                    label["renamed_at"] = l.renamed_at.into();
+                }
+                label
+            })
             .collect(),
     );
     let chat: Vec<_> = chat
@@ -981,6 +986,20 @@ const SELECT_ALL_WHERE_ID: &str = concat!(
     meeting_cols!(),
     " FROM meetings m WHERE m.id = ?1"
 );
+
+pub(crate) fn get_conn(conn: &Connection, id: &str) -> Result<Option<Meeting>> {
+    let mut stmt = conn.prepare_cached(SELECT_ALL_WHERE_ID)?;
+    let mut m = stmt.query_row(params![id], row_to_meeting).optional()?;
+    if let Some(m) = m.as_mut() {
+        let mut map = labels_for(conn, std::slice::from_ref(&m.id))?;
+        m.labels = map.remove(&m.id).unwrap_or_default();
+    }
+    Ok(m)
+}
+
+pub(crate) fn bundle_conn(conn: &Connection, m: &Meeting) -> Result<serde_json::Value> {
+    Ok(bundle_value(m, &crate::chat::list_conn(conn, &m.id)?))
+}
 
 /// Coerces SQL NULL on `notes_md` / `transcript_json` to `""` / `"[]"` because legacy rows may have NULLs there.
 fn row_to_meeting(r: &rusqlite::Row<'_>) -> rusqlite::Result<Meeting> {
@@ -1038,7 +1057,7 @@ fn labels_for(
         .collect::<Vec<_>>()
         .join(",");
     let sql = format!(
-        "SELECT ml.meeting_id, l.id, l.name, l.color, l.position, l.updated_at \
+        "SELECT ml.meeting_id, l.id, l.name, l.color, l.position, l.updated_at, l.renamed_at \
          FROM meeting_labels ml JOIN labels l ON l.id = ml.label_id \
          WHERE ml.meeting_id IN ({placeholders}) \
          ORDER BY l.name COLLATE NOCASE"
@@ -1055,6 +1074,7 @@ fn labels_for(
                     color: r.get(3)?,
                     position: r.get(4)?,
                     updated_at: r.get(5)?,
+                    renamed_at: r.get(6)?,
                 },
             ))
         },
@@ -2014,6 +2034,23 @@ mod tests {
     }
 
     #[test]
+    fn id_for_source_names_the_first_of_two_copies() {
+        let repo = fresh_repo();
+        repo.db
+            .conn()
+            .execute_batch(
+                "INSERT INTO meetings (id, title, started_at, created_at, source, source_id) \
+                 VALUES ('a', 't', 0, 2, 'granola', 'n'), ('b', 't', 0, 1, 'granola', 'n');",
+            )
+            .unwrap();
+        assert_eq!(
+            repo.id_for_source("granola", "n").unwrap().as_deref(),
+            Some("b")
+        );
+        assert!(repo.import(imported("n", "Third")).unwrap().is_none());
+    }
+
+    #[test]
     fn a_failed_import_rolls_back_the_row() {
         let repo = fresh_repo();
         let mut bad = imported("not_1", "Half written");
@@ -2070,6 +2107,7 @@ mod tests {
                 color: "blue".into(),
                 position: 3,
                 updated_at: 42,
+                renamed_at: 0,
             }],
         };
         let chat = ChatMessage {
@@ -2094,17 +2132,18 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(repo.cloud_hashes().unwrap(), [(m.id.clone(), None)]);
+        assert_eq!(repo.cloud_hashes().unwrap(), [(m.id.clone(), None, None)]);
         let before = repo.meeting_bundle(&m.id).unwrap().unwrap();
-        repo.set_cloud_hash(&m.id, "abc").unwrap();
+        repo.cloud_stored(&m.id, None, "abc", Some(4)).unwrap();
         assert_eq!(
             repo.cloud_hashes().unwrap(),
-            [(m.id.clone(), Some("abc".into()))]
+            [(m.id.clone(), None, Some("abc".into()))]
         );
         assert_eq!(repo.get(&m.id).unwrap().unwrap().updated_at, m.updated_at);
         assert_eq!(repo.meeting_bundle(&m.id).unwrap().unwrap(), before);
-        repo.clear_cloud_hashes().unwrap();
-        assert_eq!(repo.cloud_hashes().unwrap(), [(m.id, None)]);
+        repo.clear_cloud_hashes(None).unwrap();
+        assert_eq!(repo.cloud_hashes().unwrap(), [(m.id.clone(), None, None)]);
+        assert_eq!(repo.cloud_outgoing(&m.id).unwrap().unwrap().base, None);
         assert!(repo.meeting_bundle("nope").unwrap().is_none());
     }
 
@@ -2138,11 +2177,13 @@ mod tests {
         )
         .unwrap();
         moved("an edit", &mut last);
-        repo.set_cloud_hash(&m.id, "abc").unwrap();
+        repo.cloud_stored(&m.id, None, "abc", Some(1)).unwrap();
         moved("a push", &mut last);
-        repo.clear_cloud_hashes().unwrap();
+        repo.cloud_stored(&m.id, None, "abd", None).unwrap();
+        moved("a push the Cloud settled the other way", &mut last);
+        repo.clear_cloud_hashes(None).unwrap();
         moved("a cleared hash", &mut last);
-        repo.set_cloud_hash(&m.id, "abc").unwrap();
+        repo.cloud_stored(&m.id, None, "abc", Some(2)).unwrap();
         moved("a second push", &mut last);
         repo.delete(&m.id).unwrap();
         moved("a deletion", &mut last);
@@ -2159,13 +2200,25 @@ mod tests {
             .unwrap()
         };
         let (pushed, never) = (mk("Pushed"), mk("Never"));
-        repo.set_cloud_hash(&pushed.id, "h").unwrap();
+        repo.cloud_stored(&pushed.id, Some("mac-a"), "h", Some(7))
+            .unwrap();
         assert!(repo.cloud_tombstones().unwrap().is_empty());
         repo.delete(&never.id).unwrap();
         assert!(repo.cloud_tombstones().unwrap().is_empty());
         repo.delete(&pushed.id).unwrap();
-        assert_eq!(repo.cloud_tombstones().unwrap(), [pushed.id]);
-        repo.clear_cloud_tombstones().unwrap();
+        let t = repo.cloud_tombstones().unwrap().remove(0);
+        assert_eq!(
+            (t.meeting_id.as_str(), t.home.as_deref(), t.base),
+            (pushed.id.as_str(), Some("mac-a"), Some(7))
+        );
+        assert!((chrono::Utc::now().timestamp_millis() - t.deleted_at).abs() < 60_000);
+        let older = crate::CloudTombstone {
+            deleted_at: t.deleted_at - 1,
+            ..t.clone()
+        };
+        repo.clear_cloud_tombstone(&older).unwrap();
+        assert_eq!(repo.cloud_tombstones().unwrap(), std::slice::from_ref(&t));
+        repo.clear_cloud_tombstone(&t).unwrap();
         assert!(repo.cloud_tombstones().unwrap().is_empty());
     }
 
@@ -2336,6 +2389,79 @@ mod tests {
 
         let p = repo.search_page("  ", &none, 25, 0).unwrap();
         assert_eq!(p.total, 8, "blank query lists everything");
+    }
+
+    #[test]
+    fn search_matches_every_word_in_any_order_and_a_quoted_phrase_exactly() {
+        let repo = fresh_repo();
+        let mk = |title: &str, at, notes: &str| {
+            let m = repo
+                .create(NewMeeting {
+                    title: title.into(),
+                    started_at_unix_ms: Some(at),
+                    ..Default::default()
+                })
+                .unwrap();
+            repo.patch(
+                &m.id,
+                MeetingPatch {
+                    notes_md: Some(notes.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        };
+        mk("Phrase", 5_000, "pricing decision");
+        mk("Reversed", 4_000, "a decision on pricing");
+        mk("Pricing", 3_000, "the decision we made");
+        mk("One word", 2_000, "pricing only");
+        mk("Symbols", 1_000, "notes:foo OR follow-up");
+
+        let titles = |q: &str| -> Vec<String> {
+            let found = search(&repo, q, 50).unwrap_or_else(|e| panic!("{q:?}: {e}"));
+            found.into_iter().map(|m| m.title).collect()
+        };
+        let both_words = ["Phrase", "Reversed", "Pricing"];
+        for q in [
+            "pricing decision",
+            "decision pricing",
+            "pricing dec",
+            "- pricing - decision",
+        ] {
+            assert_eq!(titles(q), both_words, "{q:?}");
+        }
+        for q in [
+            "\"pricing decision\"",
+            "\u{201c}pricing decision\u{201d}",
+            "\"pricing dec",
+        ] {
+            assert_eq!(titles(q), ["Phrase"], "{q:?}");
+        }
+        assert_eq!(titles("\"a decision\" pricing"), ["Reversed"]);
+        assert_eq!(
+            titles("pri decision"),
+            [""; 0],
+            "a finished word matches whole"
+        );
+        assert_eq!(
+            titles("\"pricing dec\""),
+            [""; 0],
+            "a closed quote matches whole words"
+        );
+        for q in ["notes:foo", "foo OR", "follow-up", "up foo"] {
+            assert_eq!(titles(q), ["Symbols"], "{q:?}");
+        }
+        for q in [
+            "pricing OR foo",
+            "pricing NOT decision",
+            "\"",
+            "\"\"",
+            "-",
+            "*",
+            "(",
+        ] {
+            assert_eq!(titles(q), [""; 0], "{q:?}");
+        }
     }
 
     #[test]

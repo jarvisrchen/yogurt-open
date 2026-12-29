@@ -17,7 +17,7 @@ pub struct Meeting<'a> {
     pub title: &'a str,
     pub started_at_unix_ms: i64,
     pub ended_at_unix_ms: Option<i64>,
-    pub body_md: &'a str,
+    pub body_md: std::borrow::Cow<'a, str>,
 }
 
 impl MarkdownExporter {
@@ -46,7 +46,7 @@ impl MarkdownExporter {
         let final_path = self.notes_dir.join(&fname);
         let tmp_path = self.notes_dir.join(format!("{fname}.tmp"));
 
-        let content = render_yaml_frontmatter(m) + m.body_md;
+        let content = render_yaml_frontmatter(m) + &m.body_md;
 
         // A crash may have left a stale `.tmp` that would fail `create_new`.
         let _ = std::fs::remove_file(&tmp_path);
