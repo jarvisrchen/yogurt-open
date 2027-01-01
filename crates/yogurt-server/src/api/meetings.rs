@@ -362,10 +362,8 @@ pub(crate) fn exporter_view(m: &Meeting) -> ExpMeeting<'_> {
         title: &m.title,
         started_at_unix_ms: m.started_at,
         ended_at_unix_ms: m.ended_at,
-        body_md: match &m.enriched_md {
-            Some(md) => yogurt_notes::render::code_as_typed(md).into(),
-            None => m.notes_md.as_str().into(),
-        },
+        body_md: m.enriched_md.as_deref().unwrap_or(&m.notes_md),
+        merged: m.enriched_md.is_some(),
     }
 }
 

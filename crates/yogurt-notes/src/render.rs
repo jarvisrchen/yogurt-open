@@ -107,12 +107,125 @@ pub fn code_as_typed(md: &str) -> String {
     for (ev, code) in Parser::new(md).into_offset_iter() {
         if matches!(ev, Event::Code(_) | Event::Start(Tag::CodeBlock(_))) {
             out.push_str(&md[pos..code.start]);
-            let code_md = md[code.clone()].replace("&lt;", "<").replace("&gt;", ">");
-            out.push_str(&code_md.replace("&amp;", "&"));
+            out.push_str(&decode_code(&md[code.clone()]));
             pos = code.end;
         }
     }
     out + &md[pos..]
+}
+
+fn decode_code(code: &str) -> String {
+    code.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// A typed table's rows come back together, since the merge parts them with blank lines.
+/// An entity whose character would turn into markup stays escaped, with a backslash, so the rendered text is unchanged.
+pub fn plain_markdown(md: &str) -> String {
+    let md = join_table_rows(&strip_markers(md));
+    let mut out = String::with_capacity(md.len());
+    let mut pos = 0;
+    for (ev, code) in Parser::new(&md).into_offset_iter() {
+        if matches!(ev, Event::Code(_) | Event::Start(Tag::CodeBlock(_))) {
+            decode_text(&md[pos..code.start], &mut out);
+            out.push_str(&decode_code(&md[code.clone()]));
+            pos = code.end;
+        }
+    }
+    decode_text(&md[pos..], &mut out);
+    out
+}
+
+fn decode_text(md: &str, out: &mut String) {
+    let mut rest = md;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let Some((entity, after)) = ["&amp;", "&lt;", "&gt;", "&nbsp;"]
+            .into_iter()
+            .find_map(|e| rest.strip_prefix(e).map(|after| (e, after)))
+        else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        // Granola's summaries arrive with `\&`, so the sanitizer's `&amp;` after it reads "&amp;" once rendered.
+        let backslashes = out.len() - out.trim_end_matches('\\').len();
+        if backslashes % 2 == 1 {
+            out.pop();
+        }
+        let line = &out[out.rfind('\n').map_or(0, |n| n + 1)..];
+        match entity {
+            "&amp;" if starts_entity(after) => out.push_str("\\&"),
+            "&amp;" => out.push('&'),
+            "&lt;" if after.starts_with(|c: char| c.is_ascii_alphabetic() || "/!?".contains(c)) => {
+                out.push_str("\\<")
+            }
+            "&lt;" => out.push('<'),
+            "&gt;" if starts_block(line) => out.push_str("\\>"),
+            "&gt;" => out.push('>'),
+            _ => out.push('\u{a0}'),
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+}
+
+fn starts_entity(s: &str) -> bool {
+    let name = s.strip_prefix('#').unwrap_or(s);
+    let len = name.len()
+        - name
+            .trim_start_matches(|c: char| c.is_ascii_alphanumeric())
+            .len();
+    len > 0 && name[len..].starts_with(';')
+}
+
+fn starts_block(line: &str) -> bool {
+    line.split_whitespace().all(|t| {
+        matches!(t, "-" | "*" | "+" | ">")
+            || t.strip_suffix(['.', ')'])
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+fn join_table_rows(md: &str) -> String {
+    let code: Vec<_> = Parser::new(md)
+        .into_offset_iter()
+        .filter(|(ev, _)| matches!(ev, Event::Start(Tag::CodeBlock(_))))
+        .map(|(_, range)| range)
+        .collect();
+    let mut at = 0;
+    let lines: Vec<(usize, &str)> = md
+        .split_inclusive('\n')
+        .map(|l| {
+            at += l.len();
+            (at - l.len(), l)
+        })
+        .collect();
+    let text = |i: usize| lines.get(i).map_or("", |(_, l)| l.trim());
+    let row = |l: &str| l.len() > 1 && l.starts_with('|') && l.ends_with('|');
+    let divider = |l: &str| row(l) && l.contains('-') && l.chars().all(|c| "|-: ".contains(c));
+    let header =
+        |i: usize| divider(text(i + 1)) || (text(i + 1).is_empty() && divider(text(i + 2)));
+    let mut out = String::with_capacity(md.len());
+    let mut in_table = false;
+    for (i, &(start, line)) in lines.iter().enumerate() {
+        if code.iter().any(|r| r.contains(&start)) {
+            in_table = false;
+        } else if text(i).is_empty() {
+            if in_table && row(text(i + 1)) && !header(i + 1) {
+                continue;
+            }
+            in_table = false;
+        } else if !row(text(i)) {
+            in_table = false;
+        } else if !in_table {
+            in_table = header(i);
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 fn wrap_ai(rendered: &str, ts: u64, user_runs: &[(usize, usize)]) -> String {
@@ -285,5 +398,66 @@ mod tests {
              ### <span data-ai-grey data-ts=\"24\">Launch</span>\n\n\
              ## Mine\n\n"
         );
+    }
+
+    #[test]
+    fn plain_markdown_drops_markers_and_reads_as_typed() {
+        let stored = "## <span data-ai-grey=\"\" data-ts=\"0\">Decisions</span>\n\n\
+            - <span data-ai-grey=\"\" data-ts=\"90\">Roll out to 25% <span data-transcript-link=\"\" data-ts=\"90\">↳ 01:30</span></span>\n\
+            \x20 - <span data-ai-grey=\"\" data-ts=\"21\">R&amp;D error rate &lt;1% <span data-transcript-link=\"\" data-ts=\"21\">↳ 00:21</span></span>\n\
+            - Ship the **beta** to [the list](https://example.com/?a=1&amp;b=2)\n\n\
+            | Owner | Task |\n\n|---|---|\n\n| Sam | Landing |\n\n\
+            ```sh\ncurl \"a?x=1&amp;y=2\" | jq '.n &lt; 3'\n\n| not | a row |\n\n| still | code |\n```\n";
+        assert_eq!(
+            plain_markdown(stored),
+            "## Decisions\n\n\
+             - Roll out to 25%\n\
+             \x20 - R&D error rate <1%\n\
+             - Ship the **beta** to [the list](https://example.com/?a=1&b=2)\n\n\
+             | Owner | Task |\n|---|---|\n| Sam | Landing |\n\n\
+             ```sh\ncurl \"a?x=1&y=2\" | jq '.n < 3'\n\n| not | a row |\n\n| still | code |\n```\n"
+        );
+    }
+
+    #[test]
+    fn plain_markdown_keeps_an_entity_escaped_where_its_character_would_be_markup() {
+        assert_eq!(plain_markdown("a &lt;b&gt; tag"), "a \\<b> tag");
+        assert_eq!(plain_markdown("&amp;lt; stays text"), "\\&lt; stays text");
+        assert_eq!(plain_markdown("&gt; not a quote"), "\\> not a quote");
+        assert_eq!(plain_markdown("- &gt; not a quote"), "- \\> not a quote");
+        assert_eq!(plain_markdown("a &gt; b"), "a > b");
+        assert_eq!(plain_markdown("x&nbsp;y &copy;"), "x\u{a0}y &copy;");
+    }
+
+    #[test]
+    fn plain_markdown_reads_an_escaped_ampersand_once() {
+        assert_eq!(
+            plain_markdown("### Risks \\&amp; Next Steps, \\&lt;80%"),
+            "### Risks & Next Steps, <80%"
+        );
+        assert_eq!(plain_markdown("a \\\\&amp; b"), "a \\\\& b");
+    }
+
+    #[test]
+    fn plain_markdown_keeps_two_tables_apart() {
+        let md = "| a |\n\n|---|\n\n| 1 |\n\n| b |\n\n|---|\n\n| 2 |\n";
+        assert_eq!(
+            plain_markdown(md),
+            "| a |\n|---|\n| 1 |\n\n| b |\n|---|\n| 2 |\n"
+        );
+    }
+
+    #[test]
+    fn plain_markdown_reads_indented_code_as_typed() {
+        assert_eq!(
+            plain_markdown("text\n\n    a &amp;lt; b\n"),
+            "text\n\n    a &lt; b\n"
+        );
+    }
+
+    #[test]
+    fn plain_markdown_leaves_lines_that_only_look_like_a_table() {
+        let md = "| one |\n\n| two |\n";
+        assert_eq!(plain_markdown(md), md);
     }
 }

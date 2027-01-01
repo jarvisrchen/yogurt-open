@@ -144,8 +144,12 @@ async fn it_enhances_a_meeting_end_to_end() {
         "markdown file starts with YAML front-matter. got: {file_body}",
     );
     assert!(
-        file_body.contains(r#"data-ai-grey="" data-ts="120""#),
-        "markdown file contains wire-format spans. got: {file_body}",
+        !file_body.contains("<span") && !file_body.contains("data-") && !file_body.contains('↳'),
+        "markdown file is plain Markdown. got: {file_body}",
+    );
+    assert!(
+        file_body.contains("- pricing"),
+        "markdown file keeps the notes. got: {file_body}",
     );
     assert!(
         file_body.contains("Sales sync"),

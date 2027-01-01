@@ -1,5 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { bucketName, chartTicks, visibleBuckets } from "./statsChart";
+
+vi.setSystemTime(new Date(2026, 10, 13, 12));
 
 const hours = (busy: number[]) => Array.from({ length: 24 }, (_, h) => ({ key: String(h).padStart(2, "0"), n: busy.includes(h) ? 1 : 0 }));
 const span = (bs: { key: string }[]) => [bs[0].key, bs.at(-1)!.key];

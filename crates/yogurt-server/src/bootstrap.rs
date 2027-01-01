@@ -99,6 +99,46 @@ pub fn repair_escaped_span_rows(state: &AppState) -> Result<usize> {
     Ok(n)
 }
 
+/// Safe beside the running server: a note the app writes meanwhile is already plain Markdown,
+/// which no longer matches an older version's file, so it is skipped.
+pub fn upgrade_note_files(state: &AppState) -> Result<usize> {
+    type Row = (String, String, i64, Option<i64>, String, Option<String>);
+    let rows = state.db.with_conn(|conn| -> rusqlite::Result<Vec<Row>> {
+        conn.prepare("SELECT id, title, started_at, ended_at, notes_md, enriched_md FROM meetings")?
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?
+            .collect()
+    })?;
+    let mut upgraded = 0;
+    for (id, title, started_at, ended_at, notes_md, enriched_md) in &rows {
+        let view = crate::markdown_exporter::Meeting {
+            id,
+            title,
+            started_at_unix_ms: *started_at,
+            ended_at_unix_ms: *ended_at,
+            body_md: enriched_md.as_deref().unwrap_or(notes_md),
+            merged: enriched_md.is_some(),
+        };
+        match state.markdown_exporter.upgrade(&view) {
+            Ok(true) => upgraded += 1,
+            Ok(false) => {}
+            Err(e) => tracing::warn!(meeting = %id, error = %e, "note file not upgraded"),
+        }
+    }
+    if upgraded > 0 {
+        tracing::info!(files = upgraded, "rewrote note files as plain Markdown");
+    }
+    Ok(upgraded)
+}
+
 /// Escaped transcript-link spans are dropped whole because their `↳ mm:ss` text duplicates the
 /// real link that follows. Other escaped span tags are stripped, keeping the text between them.
 fn strip_escaped_spans(s: &str) -> String {

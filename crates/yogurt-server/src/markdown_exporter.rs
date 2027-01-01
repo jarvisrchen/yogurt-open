@@ -4,12 +4,14 @@
 //! `~/.yogurt/notes/<YYYY-MM-DD-HHmm>-<slug>-<id6>.md` (id6 = last 6 alphanumeric id chars) with YAML front-matter.
 
 use anyhow::{Context, Result};
-use chrono::DateTime;
+use chrono::{DateTime, Local, SecondsFormat};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub struct MarkdownExporter {
     notes_dir: PathBuf,
+    /// One writer at a time, so the boot upgrade never puts back an older body over a save, and two writes never share a `.tmp`.
+    lock: std::sync::Mutex<()>,
 }
 
 pub struct Meeting<'a> {
@@ -17,13 +19,18 @@ pub struct Meeting<'a> {
     pub title: &'a str,
     pub started_at_unix_ms: i64,
     pub ended_at_unix_ms: Option<i64>,
-    pub body_md: std::borrow::Cow<'a, str>,
+    pub body_md: &'a str,
+    /// `body_md` is an `enriched_md`, with the merge's marker spans and entities, and not notes as typed.
+    pub merged: bool,
 }
 
 impl MarkdownExporter {
     pub fn new(notes_dir: PathBuf) -> Result<Self> {
         std::fs::create_dir_all(&notes_dir).with_context(|| format!("mkdir {notes_dir:?}"))?;
-        Ok(Self { notes_dir })
+        Ok(Self {
+            notes_dir,
+            lock: Default::default(),
+        })
     }
 
     pub fn notes_dir(&self) -> &Path {
@@ -42,11 +49,25 @@ impl MarkdownExporter {
     /// loss the file contents can be empty or torn without the fsyncs.
     /// UTC date comes from `started_at_unix_ms`, `<slug>` falls back to `untitled`.
     pub fn write(&self, m: &Meeting<'_>) -> Result<PathBuf> {
+        let _held = self.held();
+        self.write_held(m)
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write_held(&self, m: &Meeting<'_>) -> Result<PathBuf> {
         let fname = filename_for(m)?;
         let final_path = self.notes_dir.join(&fname);
         let tmp_path = self.notes_dir.join(format!("{fname}.tmp"));
 
-        let content = render_yaml_frontmatter(m) + &m.body_md;
+        let body = if m.merged {
+            yogurt_notes::render::plain_markdown(m.body_md).into()
+        } else {
+            std::borrow::Cow::Borrowed(m.body_md)
+        };
+        let content = render_yaml_frontmatter(m) + &body;
 
         // A crash may have left a stale `.tmp` that would fail `create_new`.
         let _ = std::fs::remove_file(&tmp_path);
@@ -78,8 +99,41 @@ impl MarkdownExporter {
         Ok(final_path)
     }
 
+    /// Rewrites the meeting's file in the current format when it holds exactly what an older version wrote
+    /// for the row, so a file edited by hand is never replaced.
+    pub fn upgrade(&self, m: &Meeting<'_>) -> Result<bool> {
+        let _held = self.held();
+        let current = self.path_for(m)?;
+        let legacy = self.legacy_path(m)?;
+        let mut found = false;
+        for path in [&current, &legacy] {
+            if path == &legacy && (legacy == current || !frontmatter_id_is(&legacy, m.id)) {
+                continue;
+            }
+            let text = match std::fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).with_context(|| format!("read {path:?}")),
+            };
+            // Since code reads as typed in the file, an enhanced body was written that way, and as stored before.
+            let written = |body: &str| {
+                body == m.body_md
+                    || (m.merged && body == yogurt_notes::render::code_as_typed(m.body_md))
+            };
+            if !legacy_body(&text, m).is_some_and(written) {
+                return Ok(false);
+            }
+            found = true;
+        }
+        if found {
+            self.write_held(m)?;
+        }
+        Ok(found)
+    }
+
     /// Removes the meeting's file, and its legacy-named file when that one belongs to this meeting.
     pub fn remove(&self, m: &Meeting<'_>) -> Result<()> {
+        let _held = self.held();
         let path = self.path_for(m)?;
         match std::fs::remove_file(&path) {
             Ok(()) => {}
@@ -92,9 +146,7 @@ impl MarkdownExporter {
     /// Older versions named files with the first 6 id characters, which time-ordered ids share.
     /// The front-matter id check keeps a twin's file safe.
     fn remove_legacy(&self, m: &Meeting<'_>) -> Result<()> {
-        let legacy = self
-            .notes_dir
-            .join(name_with(m, |id| &id[..id.len().min(6)])?);
+        let legacy = self.legacy_path(m)?;
         if legacy == self.path_for(m)? || !frontmatter_id_is(&legacy, m.id) {
             return Ok(());
         }
@@ -104,6 +156,26 @@ impl MarkdownExporter {
             Err(e) => Err(e).with_context(|| format!("remove {legacy:?}")),
         }
     }
+
+    fn legacy_path(&self, m: &Meeting<'_>) -> Result<PathBuf> {
+        Ok(self
+            .notes_dir
+            .join(name_with(m, |id| &id[..id.len().min(6)])?))
+    }
+}
+
+/// The body of a file an older version wrote for `m`, whose front matter held its id and title and times in
+/// unix milliseconds. Enhance wrote times from the request, which can differ from the row's, so any count.
+fn legacy_body<'t>(text: &'t str, m: &Meeting<'_>) -> Option<&'t str> {
+    let head = format!(
+        "---\nid: {}\ntitle: {}\nstarted_at: ",
+        m.id,
+        yaml_escape(m.title)
+    );
+    let (start, rest) = text.strip_prefix(&head)?.split_once("\nended_at: ")?;
+    let (end, body) = rest.split_once("\n---\n\n")?;
+    let ms = |t: &str| t.parse::<i64>().is_ok();
+    (ms(start) && (end == "null" || ms(end))).then_some(body)
 }
 
 fn frontmatter_id_is(path: &Path, id: &str) -> bool {
@@ -159,15 +231,21 @@ fn slugify(s: &str) -> String {
 }
 
 fn render_yaml_frontmatter(m: &Meeting<'_>) -> String {
+    let time = |ms: i64| {
+        DateTime::from_timestamp_millis(ms).map_or_else(
+            || ms.to_string(),
+            |t| {
+                t.with_timezone(&Local)
+                    .to_rfc3339_opts(SecondsFormat::Secs, false)
+            },
+        )
+    };
     format!(
         "---\nid: {id}\ntitle: {title}\nstarted_at: {start}\nended_at: {end}\n---\n\n",
         id = m.id,
         title = yaml_escape(m.title),
-        start = m.started_at_unix_ms,
-        end = m
-            .ended_at_unix_ms
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| "null".into()),
+        start = time(m.started_at_unix_ms),
+        end = m.ended_at_unix_ms.map_or_else(|| "null".into(), time),
     )
 }
 

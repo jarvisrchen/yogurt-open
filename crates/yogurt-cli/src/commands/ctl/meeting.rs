@@ -605,18 +605,27 @@ async fn show(port_flag: Option<u16>, json_out: bool, meeting: &str) -> Result<(
 
 async fn summary(port_flag: Option<u16>, json_out: bool, meeting: &str) -> Result<(), CtlError> {
     let r = MeetingRef::parse(meeting);
-    let (body, source) = match resolve_read(port_flag, &r).await? {
-        Resolved::Server(c, id) => (
-            c.get_text(&format!("/api/meetings/{id}/markdown")).await?,
-            "server",
-        ),
+    let (text, source) = match resolve_read(port_flag, &r).await? {
+        Resolved::Server(c, id) => {
+            let file = c.get_text(&format!("/api/meetings/{id}/markdown")).await?;
+            // A file an older version wrote and the user edited since still holds marker spans.
+            let old = ["<span data-ai-grey", "<span data-transcript-link"];
+            let text = if old.iter().any(|m| file.contains(m)) {
+                yogurt_notes::ast::strip_markers(&file)
+            } else {
+                file
+            };
+            (text, "server")
+        }
         Resolved::Db(db, id) => {
             let repo = yogurt_db::MeetingRepo::new(db);
             let m = get_or_not_found(&repo, &id)?;
-            (m.enriched_md.unwrap_or(m.notes_md), "db")
+            let text = m
+                .enriched_md
+                .map_or(m.notes_md, |md| yogurt_notes::render::plain_markdown(&md));
+            (text, "db")
         }
     };
-    let text = strip_tags(&body);
     if json_out {
         println!("{}", json!({ "summary": text, "source": source }));
     } else {
@@ -626,21 +635,6 @@ async fn summary(port_flag: Option<u16>, json_out: bool, meeting: &str) -> Resul
         println!("{text}");
     }
     Ok(())
-}
-
-/// Strip the `<span data-ai-grey ...>` / `<span data-transcript-link ...>` wrappers the enhance renderer embeds.
-fn strip_tags(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut in_tag = false;
-    for ch in s.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            c if !in_tag => out.push(c),
-            _ => {}
-        }
-    }
-    out
 }
 
 #[derive(Debug, Deserialize)]

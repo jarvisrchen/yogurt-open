@@ -169,6 +169,12 @@ pub async fn run_with_config(cfg: RunConfig) -> Result<()> {
     if let Err(e) = bootstrap::repair_escaped_span_rows(&state) {
         tracing::warn!(error = %e, "escaped-span repair failed; continuing");
     }
+    let upgrading = state.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = bootstrap::upgrade_note_files(&upgrading) {
+            tracing::warn!(error = %e, "note file upgrade failed");
+        }
+    });
 
     // Reads its enable flag every tick, so toggling takes effect immediately.
     detect::spawn(state.clone());

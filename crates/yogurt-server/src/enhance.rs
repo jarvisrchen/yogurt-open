@@ -160,7 +160,8 @@ pub async fn enhance(
                     title: &m.title,
                     started_at_unix_ms: m.started_at,
                     ended_at_unix_ms: m.ended_at,
-                    body_md: m.notes_md.as_str().into(),
+                    body_md: &m.notes_md,
+                    merged: false,
                 };
                 if let Err(e) = exporter.remove(&view) {
                     tracing::warn!(?e, "too-short: could not remove markdown file");
@@ -495,6 +496,7 @@ pub async fn enhance(
                         format!("stash enhance: {e}"),
                     )
                 })?;
+            let (started_at, ended_at): (i64, Option<i64>);
             // Release the DB lock before the filesystem write begins.
             {
                 let writer = storage.writer();
@@ -532,11 +534,12 @@ pub async fn enhance(
                     ],
                 )
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db upsert: {e}")))?;
-                title_for_blocking = conn
+                // The file takes the row's times, since a request without them sent placeholders.
+                (title_for_blocking, started_at, ended_at) = conn
                     .query_row(
-                        "SELECT title FROM meetings WHERE id = ?1",
+                        "SELECT title, started_at, ended_at FROM meetings WHERE id = ?1",
                         rusqlite::params![meeting_id_for_blocking],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db read: {e}")))?;
             }
@@ -545,9 +548,10 @@ pub async fn enhance(
                 .write(&ExpMeeting {
                     id: &meeting_id_for_blocking,
                     title: &title_for_blocking,
-                    started_at_unix_ms,
-                    ended_at_unix_ms,
-                    body_md: yogurt_notes::render::code_as_typed(&enriched_md_for_blocking).into(),
+                    started_at_unix_ms: started_at,
+                    ended_at_unix_ms: ended_at,
+                    body_md: &enriched_md_for_blocking,
+                    merged: true,
                 })
                 .map(|path| (path, title_for_blocking.clone()))
                 .map_err(|e| {

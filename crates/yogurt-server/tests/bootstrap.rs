@@ -208,3 +208,61 @@ fn cli_main_only_loads_env_local_when_dev_flag_passed() {
         "--dev arg check must appear before dotenvy::from_filename in main.rs"
     );
 }
+
+#[test]
+fn it_upgrades_only_the_note_files_an_older_version_wrote() {
+    let (state, _tmp) = test_state();
+    let repo = &state.meeting_repo;
+    let enhanced = "- <span data-ai-grey=\"\" data-ts=\"9\">Ship it <span data-transcript-link=\"\" data-ts=\"9\">↳ 00:09</span></span>\n";
+    let mut files = Vec::new();
+    for (title, edited) in [("Untouched", false), ("Edited", true)] {
+        let m = repo
+            .create(yogurt_db::NewMeeting {
+                title: title.into(),
+                started_at_unix_ms: Some(1_782_655_800_000),
+                id: None,
+            })
+            .unwrap();
+        let m = repo
+            .patch(
+                &m.id,
+                yogurt_db::MeetingPatch {
+                    enriched_md: Some(Some(enhanced.into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let path = state
+            .markdown_exporter
+            .path_for(&yogurt_server::__test_only_markdown_exporter::Meeting {
+                id: &m.id,
+                title: &m.title,
+                started_at_unix_ms: m.started_at,
+                ended_at_unix_ms: m.ended_at,
+                body_md: "",
+                merged: true,
+            })
+            .unwrap();
+        let mut old = format!(
+            "---\nid: {}\ntitle: \"{title}\"\nstarted_at: {}\nended_at: null\n---\n\n{enhanced}",
+            m.id, m.started_at
+        );
+        if edited {
+            old.push_str("- a line I added\n");
+        }
+        std::fs::write(&path, &old).unwrap();
+        files.push((path, old));
+    }
+
+    assert_eq!(
+        yogurt_server::bootstrap::upgrade_note_files(&state).unwrap(),
+        1
+    );
+    let untouched = std::fs::read_to_string(&files[0].0).unwrap();
+    assert!(untouched.ends_with("---\n\n- Ship it\n"), "{untouched}");
+    assert_eq!(std::fs::read_to_string(&files[1].0).unwrap(), files[1].1);
+    assert_eq!(
+        yogurt_server::bootstrap::upgrade_note_files(&state).unwrap(),
+        0
+    );
+}

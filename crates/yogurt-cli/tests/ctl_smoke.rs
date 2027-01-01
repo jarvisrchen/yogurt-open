@@ -898,17 +898,14 @@ async fn summary_is_front_matter_only_before_enhance_and_gains_content_after() {
         before.contains("id:") && before.contains("title:"),
         "expected front matter; got:\n{before}"
     );
+    let has_bullet = |text: &str| text.lines().any(|l| l.starts_with("- "));
     assert!(
-        !before.contains('\u{21b3}'),
+        !has_bullet(&before),
         "expected no enhance content before enhance ran; got:\n{before}"
     );
 
     ctl(port, tmp.path(), &["meeting", "enhance", &id]).success();
 
-    // After enhance: the deep-link marker (`render::wrap_ai`'s
-    // `↳ HH:MM`) is visible text, not inside a tag, so it survives
-    // `ctl`'s `strip_tags` -- a deterministic signal that this is the
-    // real enhanced body and not still the front-matter-only stub.
     let after = ctl(port, tmp.path(), &["meeting", "summary", &id]).success();
     let after = stdout_of(&after);
     assert!(
@@ -916,8 +913,8 @@ async fn summary_is_front_matter_only_before_enhance_and_gains_content_after() {
         "expected front matter to still be present; got:\n{after}"
     );
     assert!(
-        after.contains('\u{21b3}'),
-        "expected enhanced content (deep-link marker) after enhance; got:\n{after}"
+        has_bullet(&after) && !after.contains('\u{21b3}') && !after.contains("<span"),
+        "expected enhanced content as plain Markdown after enhance; got:\n{after}"
     );
 }
 
